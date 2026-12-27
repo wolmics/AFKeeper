@@ -41,7 +41,7 @@ Done in step 4 (real bot kinds):
   `CONNECTION`/`SMART` and adds `bots.mc_version`.
 - Connection bots reject commands in both BotServer and WebBackend. The total
   bot quota and the Smart bot quota remain enforced.
-- 75 offline backend tests pass, including the new step 4 tests.
+- 77 offline backend tests pass, including the new step 4 tests.
 
 Done in steps 2-3 (invite-only accounts and admin-managed quotas):
 
@@ -252,11 +252,17 @@ internet exposure.
     bots return `mc_version` and `capabilities`; `cancel` is a supported
     command; BotServer `mc_version` is stored on start and shown in health and
     the admin view. DemoBotServer mirrors the new kinds and fields.
-  - Website: Connection/Smart labels, version on bot cards, Cancel action
-    button, cancel command option, and updated capability text.
-  - Checked locally: 75 backend tests pass; JS syntax check passes; BotServer
+  - Website: Connection/Smart labels, version on bot cards and in the admin
+    table, Cancel action button, cancel command option, and updated capability
+    text.
+  - Review fixes: WebBackend requires BotServer sync protocol version 3 and
+    refuses older servers; Smart bots pass player-info packets to Botcraft's
+    `ManagersClient` again so its tab list stays filled; BotServer trims
+    whitespace in bot kinds; tests compare BotServer's C++ capability lists
+    and protocol version with the backend.
+  - Checked locally: 77 backend tests pass; JS syntax check passes; BotServer
     sources compile and link against the prebuilt Botcraft libraries with
     Visual Studio 2022 (the old `BotServer/build` cache points to the former
-    `C:/coding` path, so no in-place CMake rebuild was possible). A live
-    Minecraft connection was not tested.
+    `C:/coding` path, so no in-place CMake rebuild was possible). A local
+    protocol smoke check passed. A live Minecraft connection was not tested.
   - Not done yet: steps 5-10.

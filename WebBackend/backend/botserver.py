@@ -31,6 +31,8 @@ from .config import Config, is_loopback
 
 log = logging.getLogger(__name__)
 
+PROTOCOL_VERSION = 3
+
 
 class BotServerError(RuntimeError):
     pass
@@ -181,8 +183,7 @@ class BotServerClient:
                 ) as ws:
                     self._ws = ws
                     first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-                    if first.get("type") != "sync":
-                        raise BotServerError("bot server did not send a sync message")
+                    self._validate_sync(first)
 
                     self.connected = True
                     delay = 1.0
@@ -216,6 +217,17 @@ class BotServerClient:
                 break
             await asyncio.sleep(delay + random.uniform(0, delay / 4))
             delay = min(delay * 2, 30.0)
+
+    @staticmethod
+    def _validate_sync(message: object) -> None:
+        if not isinstance(message, dict) or message.get("type") != "sync":
+            raise BotServerError("bot server did not send a sync message")
+        version = message.get("protocol_version")
+        if version != PROTOCOL_VERSION:
+            raise BotServerError(
+                f"bot server speaks protocol {version!r}, but this backend needs "
+                f"protocol {PROTOCOL_VERSION}; update BotServer and WebBackend together"
+            )
 
     def _apply_sync(self, message: dict) -> None:
         self.features = set(message.get("features", []))
@@ -262,6 +274,7 @@ class BotServerClient:
 
         bot_id = message.get("bot_id")
         if message_type == "sync":
+            self._validate_sync(message)
             self._apply_sync(message)
             if self._on_sync is not None:
                 await self._on_sync(dict(self.snapshot))

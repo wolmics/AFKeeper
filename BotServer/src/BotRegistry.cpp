@@ -23,7 +23,12 @@ namespace botserver
         /// names from older managers are accepted as aliases.
         std::string NormalizeKind(const std::string& value)
         {
-            const std::string upper = ToUpper(value);
+            std::string trimmed = value;
+            trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
+                [](const unsigned char c) { return !std::isspace(c); }));
+            trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(),
+                [](const unsigned char c) { return !std::isspace(c); }).base(), trimmed.end());
+            const std::string upper = ToUpper(trimmed);
             if (upper == "AFK")
             {
                 return "CONNECTION";

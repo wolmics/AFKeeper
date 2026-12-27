@@ -8,6 +8,7 @@
 #include <botcraft/AI/SimpleBehaviourClient.hpp>
 #include <botcraft/AI/Tasks/PathfindingTask.hpp>
 #include <botcraft/Game/ConnectionClient.hpp>
+#include <botcraft/Game/ManagersClient.hpp>
 #include <botcraft/Game/Entities/EntityManager.hpp>
 #include <botcraft/Game/Entities/LocalPlayer.hpp>
 #include <botcraft/Game/Entities/entities/Entity.hpp>
@@ -155,19 +156,18 @@ namespace botserver
             // No `using TClient::Handle;` here: MSVC rejects it for handlers
             // that inherit their overload set through ProtocolCraft's
             // GenericHandler. Virtual dispatch through ProtocolCraft::Handler
-            // still reaches the base overrides; packets handled by the base
-            // are delegated explicitly below.
+            // still reaches the base overrides; the Smart client delegates
+            // the player-info hooks to ManagersClient itself.
+            virtual std::string ResolvePlayerName(const ProtocolCraft::UUID& uuid) const
+            {
+                std::lock_guard<std::mutex> lock(names_mutex_);
+                const auto it = player_names_.find(uuid);
+                return it == player_names_.end() ? std::string() : it->second;
+            }
+
             void Handle(ProtocolCraft::ClientboundPlayerChatPacket& packet) override
             {
-                std::string sender;
-                {
-                    std::lock_guard<std::mutex> lock(names_mutex_);
-                    const auto it = player_names_.find(packet.GetSender());
-                    if (it != player_names_.end())
-                    {
-                        sender = it->second;
-                    }
-                }
+                std::string sender = ResolvePlayerName(packet.GetSender());
                 if (sender.empty())
                 {
                     sender = "?";
@@ -388,7 +388,7 @@ namespace botserver
             double z_ = 0.0;
             bool has_position_ = false;
 
-            std::mutex names_mutex_;
+            mutable std::mutex names_mutex_;
             std::map<ProtocolCraft::UUID, std::string> player_names_;
         };
     } // namespace
@@ -473,14 +473,38 @@ namespace botserver
             Botcraft::SimpleBehaviourClient::Yield();
         }
 
+    protected:
+        std::string ResolvePlayerName(const ProtocolCraft::UUID& uuid) const override
+        {
+            return Botcraft::ManagersClient::GetPlayerName(uuid);
+        }
+
+        // Keep Botcraft's own tab list in sync for Smart bots. Our chat hook
+        // reads it through ResolvePlayerName; the light client uses its map.
+#if PROTOCOL_VERSION < 761 /* < 1.19.3 */
+        void Handle(ProtocolCraft::ClientboundPlayerInfoPacket& packet) override
+        {
+            Botcraft::ManagersClient::Handle(packet);
+        }
+#else
+        void Handle(ProtocolCraft::ClientboundPlayerInfoRemovePacket& packet) override
+        {
+            Botcraft::ManagersClient::Handle(packet);
+        }
+
+        void Handle(ProtocolCraft::ClientboundPlayerInfoUpdatePacket& packet) override
+        {
+            Botcraft::ManagersClient::Handle(packet);
+        }
+#endif
+
     private:
         std::atomic<bool>* cancel_flag_;
     };
 
     BotInstance::BotInstance(BotConfig config, EventBus& bus) :
         config_(std::move(config)),
-        bus_(bus),
-        active_(config_.kind == "SMART")
+        bus_(bus)
     {
     }
 

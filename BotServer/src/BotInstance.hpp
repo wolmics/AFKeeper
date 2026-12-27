@@ -106,7 +106,6 @@ namespace botserver
 
         BotSnapshot Snapshot() const;
         const BotConfig& Config() const { return config_; }
-        bool IsActive() const { return active_; }
 
     private:
         void Run();
@@ -124,7 +123,6 @@ namespace botserver
 
         BotConfig config_;
         EventBus& bus_;
-        const bool active_;
 
         mutable std::mutex snapshot_mutex_;
         BotSnapshot snapshot_;

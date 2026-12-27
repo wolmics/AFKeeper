@@ -30,7 +30,7 @@ COMMANDS = ("follow", "unfollow", "goto", "say", "cancel")
 
 # Capabilities per kind. These match what BotServer reports in its sync and
 # bot info messages; they are the fallback for bots not yet listed by a sync
-# and for older bot servers.
+# snapshot. A test checks them against BotServer's source.
 CAPABILITIES: dict[str, tuple[str, ...]] = {
     KIND_CONNECTION: (
         "auto-respawn", "chat-read", "low-health-disconnect", "reconnect",

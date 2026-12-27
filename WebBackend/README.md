@@ -124,8 +124,8 @@ Delete `data/test.db` to start over.
 | Preset | Linked accounts | Bots at once | Smart bots | Commands |
 |---|---|---|---|---|
 | Starter | 3 | 3 | 0 | none (chat read-only) |
-| Standard | 10 | 6 | 2 | follow, unfollow, goto, say |
-| Full | 20 | 10 | 10 | follow, unfollow, goto, say |
+| Standard | 10 | 6 | 2 | follow, unfollow, goto, say, cancel |
+| Full | 20 | 10 | 10 | follow, unfollow, goto, say, cancel |
 
 Presets live in `backend/plans.py`; `DEFAULT_PRESET` picks the preset for new
 users created by optional public registration or Microsoft sign-in. Each user

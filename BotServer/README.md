@@ -84,6 +84,8 @@ Server sends this right after the handshake:
   only with `--botcraft-auth`.
 - `health` is `null` until the first health packet arrives. `pos` is `null`
   until a position is known.
+- The website backend requires `protocol_version` 3 in the first `sync` and
+  refuses a BotServer with any other version. Update both together.
 
 Manager to server:
 

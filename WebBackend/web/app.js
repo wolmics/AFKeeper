@@ -934,6 +934,7 @@ function renderAdmin() {
       bot.mc_name || bot.account_id,
       `${bot.host}:${bot.port}`,
       kindLabel(bot.kind),
+      bot.mc_version || "—",
       bot.state,
       bot.health === null || bot.health === undefined ? "—" : Number(bot.health).toFixed(1),
       bot.low_health_disconnect > 0 ? `≤ ${bot.low_health_disconnect}` : "off",
@@ -942,8 +943,9 @@ function renderAdmin() {
     for (const [index, value] of cells.entries()) {
       const cell = document.createElement("td");
       cell.textContent = value;
-      if (index === 5) cell.className = "state-" + bot.state;
-      if (index === 8) cell.className = "muted";
+      if (index === 5) cell.title = (bot.capabilities || []).join(", ");
+      if (index === 6) cell.className = "state-" + bot.state;
+      if (index === cells.length - 1) cell.className = "muted";
       row.append(cell);
     }
     botsBody.append(row);
