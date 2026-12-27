@@ -1,0 +1,6 @@
+# Example Caddy reverse proxy with automatic HTTPS.
+# Install Caddy on the host, replace the host name with the host part of
+# PUBLIC_URL in .env, and run:  caddy run --config Caddyfile
+bots.example.com {
+    reverse_proxy 127.0.0.1:8000
+}

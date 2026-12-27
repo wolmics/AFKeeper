@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: 2026 AFKeeper contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .api import router
+from .botserver import BotServerClient
+from .config import Config, load_config
+from .db import Database
+from .demo import DemoBotServer
+from .errors import ServiceError
+from .microsoft import AuthError, MicrosoftAuth
+from .security import RateLimiter, SecretBox
+from .service import BotService
+
+log = logging.getLogger(__name__)
+
+
+def create_app(
+    config: Config | None = None,
+    *,
+    microsoft: MicrosoftAuth | None = None,
+    botserver: Any | None = None,
+) -> FastAPI:
+    config = config or load_config()
+    logging.basicConfig(
+        level=getattr(logging, config.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+    owns_microsoft = microsoft is None
+    owns_botserver = botserver is None
+    db = Database(config.db_path)
+    box = SecretBox(config.encryption_key)
+    ms = microsoft or MicrosoftAuth()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db.init()
+        service = BotService(config, db, box, ms, None)
+        client = botserver
+        if client is None:
+            if config.demo_mode:
+                client = DemoBotServer(
+                    on_event=service.on_event,
+                    on_sync=service.on_sync,
+                    on_auth=service.on_auth,
+                )
+            elif config.botserver_url:
+                client = BotServerClient(
+                    config,
+                    on_event=service.on_event,
+                    on_sync=service.on_sync,
+                    on_auth=service.on_auth,
+                )
+        service.bots = client
+        app.state.service = service
+
+        await service.start()
+        if client is not None:
+            await client.start()
+        if config.demo_mode:
+            log.warning(
+                "DEMO MODE: simulated Minecraft accounts and bots; "
+                "never expose this process beyond loopback"
+            )
+        if config.admin_emails:
+            log.info("admin setup allowlist: %s", ", ".join(config.admin_emails))
+        if not config.admin_setup_token:
+            log.info(
+                "ADMIN_SETUP_TOKEN is empty: first-admin setup is disabled until it is set"
+            )
+        log.info(
+            "backend ready: %s (bot server: %s)",
+            config.public_url,
+            "simulated" if config.demo_mode else
+            ("enabled" if client is not None else "disabled"),
+        )
+        try:
+            yield
+        finally:
+            if client is not None:
+                await client.stop()
+            await service.close()
+            if owns_microsoft:
+                await ms.aclose()
+
+    app = FastAPI(
+        title="AFKeeper API",
+        version="1.0.0",
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+        lifespan=lifespan,
+    )
+    app.state.config = config
+    app.state.db = db
+    app.state.microsoft = ms
+    app.state.limiter = RateLimiter()
+
+    origins = config.origin_list()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
+        max_age=600,
+    )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        if config.public_url.startswith("https://"):
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
+
+    @app.exception_handler(ServiceError)
+    async def handle_service_error(request: Request, error: ServiceError):
+        if error.status_code >= 500:
+            log.warning("%s %s -> %s: %s", request.method, request.url.path,
+                        error.status_code, error)
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"error": error.code, "message": str(error)},
+            headers={"WWW-Authenticate": "Session"} if error.status_code == 401 else None,
+        )
+
+    @app.exception_handler(AuthError)
+    async def handle_auth_error(request: Request, error: AuthError):
+        log.warning("auth error on %s: %s", request.url.path, error)
+        return JSONResponse(
+            status_code=400,
+            content={"error": "auth_failed", "message": str(error)},
+        )
+
+    app.include_router(router, prefix="/api")
+
+    # The public website lives in the same process. API routes are matched
+    # before the mount, so /api/* is unaffected.
+    web_dir = Path(__file__).resolve().parent.parent / "web"
+    if config.serve_web and (web_dir / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
+
+    return app
+
+
+app = create_app  # `uvicorn backend.main:app --factory`

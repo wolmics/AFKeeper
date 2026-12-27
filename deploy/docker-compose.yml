@@ -1,0 +1,66 @@
+# Self-hosted AFKeeper bot platform: BotServer + website backend.
+#
+#   cd deploy
+#   cp .env.example .env        # edit PUBLIC_URL, secrets, admin email
+#   docker compose up -d --build
+#
+# The website is published on 127.0.0.1:8000 only. Put a reverse proxy with
+# HTTPS (see Caddyfile) in front of it. BotServer is not published at all; the
+# backend reaches it on the private compose network over wss:// (TLS).
+# The botserver container creates a private CA + server certificate in the
+# botserver-certs volume on first start; the backend trusts that CA.
+
+services:
+  botserver:
+    build:
+      context: ..
+      dockerfile: BotServer/Dockerfile
+      args:
+        BOTCRAFT_GAME_VERSION: ${BOTCRAFT_GAME_VERSION:-26.2}
+    command:
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "8765"
+      - --token
+      - ${BOTSERVER_TOKEN:?set BOTSERVER_TOKEN in deploy/.env}
+      - --botcraft-auth
+    restart: unless-stopped
+    volumes:
+      # Botcraft's login cache and the Minecraft assets live here.
+      - botserver-data:/app
+      # Generated TLS certificate (server.crt, server.key, ca.crt). To bring
+      # your own, mount a folder with those three files here instead.
+      - botserver-certs:/certs
+
+  backend:
+    build:
+      context: ../WebBackend
+    restart: unless-stopped
+    depends_on:
+      - botserver
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      DB_PATH: /data/backend.db
+      # TLS to BotServer on the private compose network. The CA file is
+      # created by the botserver container; the backend retries until it
+      # exists, so the start order does not matter.
+      BOTSERVER_URL: wss://botserver:8765
+      BOTSERVER_CA_FILE: /certs/ca.crt
+      BOTSERVER_TOKEN: ${BOTSERVER_TOKEN:?set BOTSERVER_TOKEN in deploy/.env}
+      # Only the reverse proxy on the host can reach the published port.
+      FORWARDED_ALLOW_IPS: "*"
+      AUTO_RESTORE_BOTS: "true"
+    volumes:
+      - backend-data:/data
+      - botserver-certs:/certs:ro
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:8000:8000"
+
+volumes:
+  botserver-data:
+  botserver-certs:
+  backend-data:

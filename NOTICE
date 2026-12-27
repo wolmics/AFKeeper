@@ -1,0 +1,71 @@
+AFKeeper
+Copyright (C) 2026 AFKeeper contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program in the LICENSE file. If not, see <https://www.gnu.org/licenses/>.
+
+Trademarks and affiliations
+----------------------------
+
+AFKeeper is an independent project. It is not affiliated with, endorsed by or
+sponsored by Mojang Synergies AB, Microsoft Corporation or the Botcraft
+project. Minecraft is a trademark of Mojang Synergies AB. Microsoft is a
+trademark of Microsoft Corporation. "Botcraft" is the name of the upstream
+library this project builds on.
+
+Third-party components
+----------------------
+
+Botcraft (https://github.com/adepierre/Botcraft)
+  License: GNU General Public License, version 3 (GPL-3.0-only)
+  Copyright: the Botcraft authors and contributors
+  Pinned commit: 3e54657a3ccd250657c887baa46a0e43cb0515bf
+  AFKeeper links Botcraft into BotServer, so the combined work is distributed
+  under GPLv3. Botcraft's own LICENSE file stays in Botcraft/LICENSE. AFKeeper
+  applies a small local patch to Botcraft; see Botcraft/MODIFICATIONS.md after
+  running scripts/fetch-botcraft.sh, and BotServer/patches/ in this repository.
+
+nlohmann/json 3.11.3 (https://github.com/nlohmann/json)
+  Bundled as BotServer/third_party/nlohmann/json.hpp
+  License: MIT, Copyright (c) 2013-2023 Niels Lohmann. The full MIT text is
+  in BotServer/third_party/nlohmann/LICENSE.MIT.
+
+Asio (https://think-async.com/Asio/)
+  Used by BotServer and Botcraft.
+  License: Boost Software License 1.0
+
+OpenSSL (https://www.openssl.org/)
+  Used by BotServer and Botcraft for TLS and Minecraft encryption.
+  License: Apache License 2.0
+
+zlib (https://zlib.net/)
+  Used by Botcraft for Minecraft packet compression.
+  License: zlib License
+
+Other libraries inside the Botcraft folder (glfw, glm, imgui, catch2 and
+others) are optional upstream dependencies that AFKeeper does not build. Their
+license files stay in Botcraft/3rdparty/.
+
+Python packages (WebBackend)
+  Exact versions are pinned in WebBackend/requirements.lock. Direct packages:
+  - fastapi (MIT)
+  - uvicorn (BSD-3-Clause)
+  - pydantic (MIT)
+  - httpx (BSD-3-Clause)
+  - websockets (BSD-3-Clause)
+  - cryptography (Apache-2.0 OR BSD-3-Clause)
+  - python-dotenv (BSD-3-Clause)
+  Transitive packages keep their own licenses.
+
+Website font
+  Plus Jakarta Sans (https://fonts.google.com/specimen/Plus+Jakarta+Sans),
+  loaded from Google Fonts.
+  License: SIL Open Font License 1.1

@@ -1,0 +1,530 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 AFKeeper contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AFKeeper</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="sky" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M9 13h.01M15 13h.01"/><path d="M12 8V5"/><circle cx="12" cy="4" r="1"/></svg>
+      </span>
+      AFK<span>eeper</span>
+    </a>
+    <nav class="top-links" id="top-links" aria-label="Page sections">
+      <a href="#features">Features</a>
+      <a href="#plans">Plans</a>
+      <a href="/api/docs">API</a>
+    </nav>
+    <div id="top-status" class="top-status">checking service…</div>
+    <div id="top-user" class="top-user hidden">
+      <span id="top-tier" class="chip">Starter</span>
+      <span id="top-name" class="top-name"></span>
+      <button id="admin-shortcut" class="ghost hidden">Admin</button>
+      <button id="logout-button" class="ghost">Log out</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main>
+    <section id="auth-view" class="auth-view hidden">
+      <div class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow-badge"><span class="pulse-dot"></span> Minecraft AFK clients · self-hosted</p>
+          <h1>Keep your accounts online, <span>without the risk.</span></h1>
+          <p class="lead">
+            Link Minecraft accounts with the sign-in built into Botcraft, run AFK clients,
+            watch chat and disconnect before a bad situation costs you a death.
+          </p>
+          <div class="hero-cta">
+            <a class="btn primary" href="#auth-card">Get started</a>
+            <button class="btn ghost" type="button" data-auth-tab="register" id="hero-register-button">Create an account</button>
+          </div>
+          <ul class="hero-points">
+            <li>Invite-only accounts</li>
+            <li>Self-host with Docker</li>
+            <li>TLS to BotServer</li>
+          </ul>
+        </div>
+
+        <div class="hero-visual" aria-hidden="true">
+          <div class="terminal">
+            <div class="terminal-bar">
+              <span class="tdot"></span><span class="tdot"></span><span class="tdot"></span>
+              <em>botserver@node: ~</em>
+            </div>
+            <pre class="terminal-body"><span class="t-dim">$</span> <span class="t-cmd">afkeeper status</span>
+<span class="t-key">BotServer</span>   wss://botserver:8765        <span class="t-ok">connected</span>
+<span class="t-key">Clients</span>     2 online · AFK              <span class="t-ok">health 18.4 / 20</span>
+<span class="t-key">Chat</span>        4 new messages              <span class="t-ok">watching</span>
+<span class="t-key">Low health</span>  disconnect at ≤ 6 hp       <span class="t-warn">armed</span>
+<span class="t-key">Plans</span>       Starter 3 · Standard 6 · Full 10  enforced
+<span class="t-dim">$</span> <span class="t-cursor">▍</span></pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="auth-grid">
+        <div class="auth-stack">
+          <div class="card auth-card hidden" id="setup-card">
+            <p class="eyebrow-badge">First-time setup</p>
+            <h2>Create the first admin</h2>
+            <p class="hint">No admin exists yet. Enter the setup token from the server configuration (<code>ADMIN_SETUP_TOKEN</code>). This creates the first admin account with the Full preset.</p>
+            <form id="setup-form" class="stack">
+              <label>Email <input id="setup-email" type="email" autocomplete="email" required maxlength="320" placeholder="admin@example.com"></label>
+              <label>Display name <span class="optional">(optional)</span>
+                <input id="setup-name" autocomplete="nickname" maxlength="40" placeholder="Admin"></label>
+              <label>Password <input id="setup-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200" placeholder="At least 10 characters"></label>
+              <label>Setup token <input id="setup-token" type="password" autocomplete="off" required maxlength="200" placeholder="ADMIN_SETUP_TOKEN"></label>
+              <p class="hint" id="setup-password-hint">At least 10 characters. The token is set by the server operator.</p>
+              <button class="primary" type="submit">Create admin account</button>
+            </form>
+          </div>
+
+          <div class="card auth-card hidden" id="token-card">
+            <p class="eyebrow-badge">One-time link</p>
+            <h2 id="token-title">Set your password</h2>
+            <p class="hint" id="token-desc">Checking this link…</p>
+            <form id="token-form" class="stack">
+              <label>New password <input id="token-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200" placeholder="At least 10 characters"></label>
+              <label>Confirm password <input id="token-confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="200" placeholder="Repeat the password"></label>
+              <p class="hint" id="token-password-hint">At least 10 characters. The link works once.</p>
+              <button class="primary" type="submit">Save password and sign in</button>
+            </form>
+            <p class="hint"><button type="button" class="link-button" id="token-back">Back to sign in</button></p>
+          </div>
+
+          <div class="card auth-card" id="auth-card">
+            <div class="tabbar" id="auth-tabs">
+              <button data-auth-tab="login" class="active">Sign in</button>
+              <button data-auth-tab="register" id="auth-register-tab">Create account</button>
+            </div>
+
+            <form id="login-form" class="stack">
+              <label>Email <input id="login-email" type="email" autocomplete="email" required maxlength="320" placeholder="you@example.com"></label>
+              <label>Password <input id="login-password" type="password" autocomplete="current-password" required maxlength="200" placeholder="Your password"></label>
+              <button class="primary" type="submit">Sign in</button>
+              <p class="hint" id="login-register-hint">No account yet? <button type="button" class="link-button" data-auth-tab="register">Create one</button>.</p>
+              <p class="hint hidden" id="invite-only-note">Accounts are invite-only. Ask an admin for an invite link.</p>
+            </form>
+
+            <form id="register-form" class="stack hidden">
+              <label>Email <input id="register-email" type="email" autocomplete="email" required maxlength="320" placeholder="you@example.com"></label>
+              <label>Display name <span class="optional">(optional)</span>
+                <input id="register-name" autocomplete="nickname" maxlength="40" placeholder="Shown in the dashboard"></label>
+              <label>Password <input id="register-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200" placeholder="At least 10 characters"></label>
+              <p class="hint" id="register-password-hint">At least 10 characters. Passwords are stored as scrypt hashes.</p>
+              <button class="primary" type="submit">Create account</button>
+            </form>
+
+            <div id="demo-login-box" class="stack hidden demo-box">
+              <p class="hint">Local demo mode: no Microsoft account or real server is involved.</p>
+              <form id="demo-login-form" class="stack">
+                <label>Demo name <input id="demo-username" value="tester" maxlength="32" required></label>
+                <label>Demo preset
+                  <select id="demo-preset"></select>
+                </label>
+                <label class="inline"><input id="demo-admin" type="checkbox"> Demo admin (full admin panel)</label>
+                <button type="submit">Open demo dashboard</button>
+              </form>
+            </div>
+
+            <div id="microsoft-login-box" class="stack hidden">
+              <div class="divider"><span>or</span></div>
+              <button id="microsoft-login-button" class="ghost">Sign in with Microsoft</button>
+              <p class="hint">Uses a Microsoft device code: open microsoft.com/link and enter the code shown. No Azure app is needed.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card plan-card" id="plans">
+          <p class="eyebrow-badge">Plans</p>
+          <h2>Presets with custom limits, enforced on the server.</h2>
+          <div class="plan">
+            <div class="plan-head">
+              <h3>Starter <span class="chip">Preset</span></h3>
+              <p class="hint">For keeping a few accounts safe.</p>
+            </div>
+            <ul>
+              <li>Up to 3 linked accounts</li>
+              <li>Up to 3 AFK bots</li>
+              <li>Low-health disconnect</li>
+              <li>Read-only chat</li>
+            </ul>
+          </div>
+          <div class="plan featured">
+            <div class="plan-head">
+              <h3>Standard <span class="chip accent">Preset</span></h3>
+              <p class="hint">For small groups and a few Smart bots.</p>
+            </div>
+            <ul>
+              <li>Up to 10 linked accounts</li>
+              <li>Up to 6 bots, including 2 Smart bots</li>
+              <li>Follow, goto and chat commands</li>
+              <li>Low-health disconnect</li>
+            </ul>
+          </div>
+          <div class="plan">
+            <div class="plan-head">
+              <h3>Full <span class="chip">Preset</span></h3>
+              <p class="hint">Everything the bot server can do.</p>
+            </div>
+            <ul>
+              <li>Up to 20 linked accounts</li>
+              <li>Up to 10 bots, including 10 Smart bots</li>
+              <li>Follow, goto and chat commands</li>
+              <li>Low-health disconnect</li>
+            </ul>
+          </div>
+          <p class="hint">New users are invite-only by default. An admin creates accounts, sends one-time invite links and can change the preset or set custom limits.</p>
+        </div>
+      </div>
+
+      <section class="features" id="features">
+        <div class="section-head">
+          <p class="eyebrow-badge">Features</p>
+          <h2>Everything you need to <span>run clients safely.</span></h2>
+        </div>
+        <div class="feature-grid">
+          <article class="feature">
+            <span class="icon-tile blue">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3a6 6 0 0 0-5.2 9L3.5 18.3V21h3l6.3-6.3A6 6 0 1 0 15 3Z"/><circle cx="16" cy="8" r="1.4"/></svg>
+            </span>
+            <h3>Device-code sign-in</h3>
+            <p>Minecraft links use Microsoft's public device-code flow through Botcraft. Website Microsoft sign-in is optional and off by default. No Azure app, secret or redirect URI.</p>
+          </article>
+          <article class="feature">
+            <span class="icon-tile green">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7-4.4-7-9.5A4 4 0 0 1 12 7.6 4 4 0 0 1 19 10.5C19 15.6 12 20 12 20Z"/><path d="M8 12h2l1-2 2 4 1-2h2"/></svg>
+            </span>
+            <h3>Low-health disconnect</h3>
+            <p>Set a health threshold per client. It disconnects and stays offline instead of dying, for AFK and ACTIVE clients.</p>
+          </article>
+          <article class="feature">
+            <span class="icon-tile amber">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/></svg>
+            </span>
+            <h3>Live chat and commands</h3>
+            <p>Read chat over server-sent events. Smart bots accept follow, unfollow, goto and say commands when your plan has a Smart bot slot.</p>
+          </article>
+          <article class="feature">
+            <span class="icon-tile purple">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+            </span>
+            <h3>Self-hosted with Docker</h3>
+            <p>One Compose file starts BotServer and the website on your own server. Your users, limits and data stay in your database.</p>
+          </article>
+          <article class="feature">
+            <span class="icon-tile cyan">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 19 6v6c0 4.2-3 7.5-7 9-4-1.5-7-4.8-7-9V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+            </span>
+            <h3>TLS to BotServer</h3>
+            <p>The backend talks wss:// with a private CA, verified certificates and an optional mutual-TLS client certificate.</p>
+          </article>
+          <article class="feature">
+            <span class="icon-tile pink">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><path d="M16 5.5a3 3 0 0 1 0 5.5M18 20a5 5 0 0 0-3-4.6"/></svg>
+            </span>
+            <h3>Invites, limits and audit log</h3>
+            <p>Admins create users with one-time invite links, set presets or custom limits, disable users, reset passwords and sign out sessions. Every admin change goes to the audit log.</p>
+          </article>
+        </div>
+      </section>
+    </section>
+
+    <section id="app-view" class="hidden">
+      <div class="app-head">
+        <div>
+          <p class="eyebrow" id="welcome-email"></p>
+          <h1 id="welcome-name">Dashboard</h1>
+          <p id="tier-summary" class="hint"></p>
+        </div>
+        <div class="usage" id="usage"></div>
+      </div>
+
+      <nav class="tabbar app-tabs" id="app-tabs">
+        <button data-panel="bots" class="active">Clients</button>
+        <button data-panel="accounts">Accounts</button>
+        <button data-panel="chat">Chat</button>
+        <button data-panel="settings">Settings</button>
+        <button data-panel="admin" id="admin-tab" class="hidden">Admin</button>
+      </nav>
+
+      <section data-panel="bots" class="panel">
+        <div class="grid2">
+          <div class="card">
+            <h2>Start a client</h2>
+            <form id="start-bot-form" class="stack">
+              <label>Minecraft account <select id="start-account" required></select></label>
+              <div class="row">
+                <label class="grow">Server host <input id="start-host" value="mc.example.com" maxlength="253" required></label>
+                <label class="port">Port <input id="start-port" type="number" value="25565" min="1" max="65535" required></label>
+              </div>
+              <label>Client type
+                <select id="start-kind">
+                  <option value="AFK">AFK — keep online</option>
+                  <option value="ACTIVE">ACTIVE (Smart) — accepts commands</option>
+                </select>
+              </label>
+              <label>Disconnect at health
+                <span class="inline">
+                  <input id="start-low-health" type="number" min="0" max="20" step="0.5" value="6">
+                  <span class="hint">0 disables. The client stops (and stays offline) at or below this health.</span>
+                </span>
+              </label>
+              <button class="primary" type="submit">Start client</button>
+              <p class="hint" id="start-note"></p>
+            </form>
+          </div>
+
+          <div class="card">
+            <h2>Running clients</h2>
+            <div id="bots-empty" class="empty">No clients running.</div>
+            <div id="bots-list" class="bot-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="accounts" class="panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Minecraft accounts</h2>
+              <p class="hint" id="accounts-note"></p>
+            </div>
+            <span id="account-usage" class="chip"></span>
+          </div>
+
+          <div class="actions">
+            <button id="add-botcraft" class="primary">Link a Minecraft account</button>
+            <button id="add-microsoft" class="ghost hidden">Link with Microsoft sign-in</button>
+          </div>
+          <p class="hint" id="botcraft-note">
+            Sign-in runs inside BotServer with Botcraft's built-in device flow. No Python
+            login script and no Azure app registration are needed. Botcraft keeps the
+            refresh token in its own cache; this site only stores the profile key.
+          </p>
+
+          <div id="accounts-empty" class="empty">No Minecraft accounts linked yet.</div>
+          <div class="table-wrap">
+            <table id="accounts-table" class="hidden">
+              <thead>
+                <tr><th>Player</th><th>Source</th><th>Status</th><th>Session</th><th></th></tr>
+              </thead>
+              <tbody id="accounts-body"></tbody>
+            </table>
+          </div>
+
+          <form id="demo-account-form" class="row hidden">
+            <label>Simulated account name <input id="demo-account-name" value="DemoPlayer" maxlength="16"></label>
+            <button type="submit">Create simulated account</button>
+          </form>
+        </div>
+      </section>
+
+      <section data-panel="chat" class="panel hidden">
+        <div class="grid2 chat-grid">
+          <div class="card">
+            <div class="card-head">
+              <h2>Chat</h2>
+              <button id="clear-chat" class="ghost">Clear</button>
+            </div>
+            <div id="chat-log" class="log" aria-live="polite"></div>
+          </div>
+
+          <div class="card" id="command-card">
+            <h2>Commands</h2>
+            <form id="command-form" class="stack">
+              <label>Client <select id="command-bot"></select></label>
+              <label>Action
+                <select id="command-action">
+                  <option value="follow">follow</option>
+                  <option value="unfollow">unfollow</option>
+                  <option value="goto">goto</option>
+                  <option value="say">say</option>
+                </select>
+              </label>
+              <label class="cmd-field" data-for="follow">Player <input id="follow-player" maxlength="32"></label>
+              <div class="row cmd-field" data-for="goto">
+                <label>X <input id="goto-x" type="number" step="any"></label>
+                <label>Y <input id="goto-y" type="number" step="any"></label>
+                <label>Z <input id="goto-z" type="number" step="any"></label>
+              </div>
+              <label class="cmd-field hidden" data-for="say">Message <input id="say-message" maxlength="240"></label>
+              <button class="primary" type="submit">Send command</button>
+              <p id="command-hint" class="hint"></p>
+            </form>
+            <div id="readonly-commands" class="notice hidden">
+              Your plan does not include Smart bots: you can watch chat, but follow/goto/say
+              need at least one Smart bot slot. An admin can raise your limit.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="settings" class="panel hidden">
+        <div class="grid2">
+          <div class="card">
+            <h2>Profile</h2>
+            <dl class="kv">
+              <div><dt>Display name</dt><dd id="settings-name">—</dd></div>
+              <div><dt>Email</dt><dd id="settings-email">—</dd></div>
+              <div><dt>Plan</dt><dd id="settings-plan">—</dd></div>
+              <div><dt>Sign-in method</dt><dd id="settings-auth">—</dd></div>
+            </dl>
+          </div>
+
+          <div class="card">
+            <h2>Change password</h2>
+            <form id="password-form" class="stack">
+              <label>Current password
+                <input id="password-current" type="password" autocomplete="current-password" required maxlength="200">
+              </label>
+              <label>New password
+                <input id="password-new" type="password" autocomplete="new-password" required minlength="10" maxlength="200">
+              </label>
+              <label>Confirm new password
+                <input id="password-confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="200">
+              </label>
+              <p class="hint" id="password-note">
+                At least 10 characters. Changing your password signs out your other devices
+                and keeps this browser signed in.
+              </p>
+              <button class="primary" type="submit">Update password</button>
+            </form>
+            <div id="password-unavailable" class="notice hidden">
+              This account signs in with Microsoft. It has no password to change.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="admin" class="panel hidden">
+        <div id="admin-stats" class="stats"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>All running clients</h2>
+            <span class="hint" id="admin-updated"></span>
+          </div>
+          <div id="admin-bots-empty" class="empty">No clients are running.</div>
+          <div class="table-wrap">
+            <table id="admin-bots-table" class="hidden">
+              <thead>
+                <tr><th>Client</th><th>Owner</th><th>Account</th><th>Server</th><th>Kind</th><th>State</th><th>Health</th><th>Low health</th><th>Error</th></tr>
+              </thead>
+              <tbody id="admin-bots-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Create user</h2>
+              <p class="hint">The server returns a one-time invite link. Send it to the user directly. Limits left empty use the preset.</p>
+            </div>
+          </div>
+          <form id="admin-create-form" class="stack">
+            <div class="row">
+              <label class="grow">Email <input id="admin-create-email" type="email" required maxlength="320" placeholder="player@example.com"></label>
+              <label class="grow">Display name <span class="optional">(optional)</span>
+                <input id="admin-create-name" maxlength="40" placeholder="Player"></label>
+            </div>
+            <div class="row">
+              <label class="grow">Preset <select id="admin-create-preset"></select></label>
+              <label class="limit-field">Max accounts <input id="admin-create-accounts" type="number" min="0" max="1000" placeholder="Preset"></label>
+              <label class="limit-field">Max bots <input id="admin-create-bots" type="number" min="0" max="1000" placeholder="Preset"></label>
+              <label class="limit-field">Max Smart <input id="admin-create-smart" type="number" min="0" max="1000" placeholder="Preset"></label>
+            </div>
+            <label class="inline"><input id="admin-create-admin" type="checkbox"> Admin rights</label>
+            <div class="actions">
+              <button class="primary" type="submit">Create user and get invite link</button>
+            </div>
+          </form>
+          <div id="admin-link-box" class="link-box hidden">
+            <p class="hint" id="admin-link-note"></p>
+            <div class="row">
+              <input id="admin-link-input" class="grow mono" readonly>
+              <button type="button" id="admin-copy-link">Copy link</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Users</h2>
+              <p class="hint">Edits stay on screen until you press Refresh or run an action.</p>
+            </div>
+            <button type="button" id="admin-refresh" class="ghost">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>User</th><th>Status</th><th>Preset</th><th>Limits (A / B / S)</th><th>Admin</th><th>Usage</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="admin-users-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Audit log</h2>
+          <p class="hint">Recent admin changes. Passwords and link tokens are never stored here.</p>
+          <div id="admin-audit-empty" class="empty">No admin changes recorded yet.</div>
+          <div class="table-wrap">
+            <table id="admin-audit-table" class="hidden">
+              <thead>
+                <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr>
+              </thead>
+              <tbody id="admin-audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span><strong>AFKeeper</strong> © 2026 AFKeeper contributors · self-hosted Minecraft bots</span>
+    <span><a href="https://www.gnu.org/licenses/gpl-3.0.html" target="_blank" rel="noopener noreferrer">GNU GPL v3</a>, no warranty · Built with <a href="https://github.com/adepierre/Botcraft" target="_blank" rel="noopener noreferrer">Botcraft</a></span>
+    <span>API docs: <a href="/api/docs">/api/docs</a></span>
+  </footer>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <button id="modal-close" class="modal-close" aria-label="Close">×</button>
+      <h2 id="modal-title">Link a Minecraft account</h2>
+      <div id="flow-body" class="stack">
+        <p id="flow-status">Starting the sign-in…</p>
+        <div id="flow-code-box" class="code-box hidden">
+          <p>Open this page in a browser and enter the code:</p>
+          <p><a id="flow-link" target="_blank" rel="noreferrer">https://www.microsoft.com/link</a></p>
+          <div id="flow-code" class="device-code"></div>
+        </div>
+        <p id="flow-message" class="hint"></p>
+        <p id="flow-error" class="error hidden"></p>
+        <div class="actions">
+          <button id="flow-cancel" class="ghost">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

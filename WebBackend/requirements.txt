@@ -1,0 +1,9 @@
+# Direct runtime dependencies, pinned. WebBackend/requirements.lock lists every
+# package including transitive dependencies for reproducible installs.
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+pydantic==2.14.4
+httpx==0.29.0
+websockets==15.0.1
+cryptography==51.0.1
+python-dotenv==1.2.5

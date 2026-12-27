@@ -1,0 +1,52 @@
+# Build context is the repository root (BotServer/Dockerfile needs Botcraft and
+# BotServer). Exclude everything else to keep the image build small and fast.
+**/.git
+**/.gitignore
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+**/.venv
+.freebuff
+.github
+progress
+scripts
+**/*.vcxproj
+**/*.vcxproj.*
+**/*.sln
+**/*.dir
+**/build
+
+WebBackend
+FollowBot
+# deploy/ is kept: BotServer/Dockerfile copies deploy/gen-botserver-certs.sh
+# so the botserver container can create its TLS certificate on first start.
+
+# Botcraft: keep only sources, cmake and 3rdparty/asio. The system OpenSSL and
+# zlib are used (installed in BotServer/Dockerfile), GUI and tests are off.
+Botcraft/bin
+Botcraft/Assets
+Botcraft/Examples
+Botcraft/Visuals
+Botcraft/doc
+Botcraft/tests
+Botcraft/mc_version_json_files
+Botcraft/x64
+Botcraft/CMakeCache.txt
+Botcraft/CMakeFiles
+Botcraft/cmake_install.cmake
+Botcraft/3rdparty/openssl
+Botcraft/3rdparty/zlib
+Botcraft/3rdparty/glfw
+Botcraft/3rdparty/glad
+Botcraft/3rdparty/catch2
+Botcraft/3rdparty/imgui
+Botcraft/3rdparty/imgui-node-editor
+Botcraft/3rdparty/glm
+Botcraft/3rdparty/rectpack2D
+Botcraft/3rdparty/stb_image
+Botcraft/3rdparty/subprocess
+Botcraft/3rdparty/asio/asio/src
+
+BotServer/build
+BotServer/tools/msa_account.json

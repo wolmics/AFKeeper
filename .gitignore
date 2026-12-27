@@ -1,0 +1,39 @@
+# Secrets and local configuration
+.env
+**/.env
+*.pem
+*.key
+certs/
+
+# Local data
+WebBackend/data/
+*.db
+*.sqlite3
+botcraft_cached_credentials.json
+followbot_profiles.txt
+BotServer/tools/msa_account.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Upstream Botcraft checkout. scripts/fetch-botcraft.sh pins the commit.
+/Botcraft/
+
+# Build output
+BotServer/build/
+FollowBot/build/
+**/obj/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Tool state
+.freebuff/

@@ -1,0 +1,12 @@
+.env
+.env.*
+data
+certs
+tests
+__pycache__
+**/__pycache__
+*.pyc
+.pytest_cache
+*.bat
+*.md
+test.env

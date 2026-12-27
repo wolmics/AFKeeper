@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: 2026 AFKeeper contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+from __future__ import annotations
+
+import sqlite3
+
+from fastapi.testclient import TestClient
+
+from backend.config import Config
+from backend.main import create_app
+from conftest import login, start_microsoft
+
+
+def test_demo_page_and_assets_are_served(client):
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "AFKeeper" in page.text
+    # The page shows the license notice and credits Botcraft.
+    assert "GNU GPL v3" in page.text
+    assert "Built with" in page.text
+    assert client.get("/app.js").status_code == 200
+    assert client.get("/style.css").status_code == 200
+    # The static mount must not shadow the API or its docs.
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/docs").status_code == 200
+
+
+def test_login_creates_session_and_account(client):
+    flow = start_microsoft(client, "login", "code-alice")
+    assert flow["status"] == "pending"
+    assert flow["user_code"] == "TEST-CODE"
+    assert flow["verification_uri"] == "https://www.microsoft.com/link"
+    assert "device_code" not in flow
+
+    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "complete"
+
+    me = client.get("/api/me")
+    assert me.status_code == 200, me.text
+    body = me.json()
+    assert len(body["accounts"]) == 1
+    assert body["accounts"][0]["mc_name"] == "Alice"
+    assert "mc_token" not in body["accounts"][0]
+
+
+def test_unknown_flow_is_rejected(client):
+    start_microsoft(client, "login", "code-alice")
+    response = client.get("/api/auth/microsoft/msf_does-not-exist")
+    assert response.status_code == 404
+    assert client.get("/api/me").status_code == 401
+
+
+def test_cancelled_flow_is_deleted(client):
+    flow = start_microsoft(client, "login", "code-alice")
+    assert client.delete(f"/api/auth/microsoft/{flow['flow_id']}").status_code == 204
+    assert client.get(f"/api/auth/microsoft/{flow['flow_id']}").status_code == 404
+    assert client.get("/api/me").status_code == 401
+
+
+def test_pending_flow_stays_pending_until_user_signs_in(client, fake_microsoft):
+    flow = start_microsoft(client, "login", "pending-alice")
+    assert client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()["status"] == "pending"
+    assert client.get("/api/me").status_code == 401
+    # The server throttles the poll to the code's interval.
+    assert fake_microsoft.calls.count("poll") == 1
+
+
+def test_expired_flow_reports_an_error(client, app):
+    flow = start_microsoft(client, "login", "code-alice")
+    connection = sqlite3.connect(app.state.config.db_path)
+    connection.execute("UPDATE ms_flows SET expires_at = 0 WHERE flow_id = ?", (flow["flow_id"],))
+    connection.commit()
+    connection.close()
+
+    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.json()["status"] == "error"
+    assert "expired" in done.json()["error"]
+    assert client.get("/api/me").status_code == 401
+
+
+def test_me_requires_session(client):
+    assert client.get("/api/me").status_code == 401
+    assert client.get("/api/bots").status_code == 401
+
+
+def test_microsoft_signin_can_be_disabled(tmp_path, fake_microsoft, fake_botserver):
+    config = Config(
+        env="test",
+        public_url="http://testserver",
+        db_path=str(tmp_path / "off.db"),
+        encryption_key=b"k" * 32,
+        microsoft_signin=False,
+        botserver_url="ws://127.0.0.1:1",
+        botserver_token="bot-token",
+        supervisor_interval_s=3600,
+        auth_start_rate_limit=10_000,
+    )
+    app = create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
+    with TestClient(app) as off_client:
+        assert off_client.get("/api/health").json()["microsoft_signin"] is False
+        response = off_client.post("/api/auth/microsoft/start", json={"mode": "login"})
+        assert response.status_code == 400
+        assert "disabled" in response.json()["message"].lower()
+
+
+def test_link_requires_session(client):
+    response = client.post("/api/auth/microsoft/start", json={"mode": "link"})
+    assert response.status_code == 401
+
+
+def test_link_second_account_to_same_user(client):
+    login(client, "code-alice")
+    flow = start_microsoft(client, "link", "code-bob")
+    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.json()["status"] == "complete"
+    assert done.json()["account_id"]
+
+    me = client.get("/api/me").json()
+    assert {account["mc_name"] for account in me["accounts"]} == {"Alice", "Bob"}
+
+
+def test_bot_requires_auth_and_origin(client):
+    login(client, "code-alice")
+    account_id = client.get("/api/accounts").json()[0]["id"]
+
+    missing_origin = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
+    )
+    assert missing_origin.status_code == 201
+
+    hostile = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
+        headers={"Origin": "http://evil.test"},
+    )
+    assert hostile.status_code == 403
+
+
+def test_bot_lifecycle_and_ownership(client, fake_botserver):
+    login(client, "code-alice")
+    account_id = client.get("/api/accounts").json()[0]["id"]
+
+    created = client.post(
+        "/api/bots",
+        json={
+            "account_id": account_id,
+            "host": "mc.example.com",
+            "port": 25565,
+            "kind": "ACTIVE",
+        },
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert created.status_code == 201, created.text
+    bot = created.json()
+    assert bot["state"] in {"starting", "connecting"}
+    assert bot["kind"] == "ACTIVE"
+
+    start_call = fake_botserver.requests[-1]
+    assert start_call[0] == "bot.start"
+    assert start_call[2]["auth"]["token"].startswith("mc:")
+
+    # Same account, second bot: rejected before it reaches BotServer.
+    duplicate = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert duplicate.status_code == 409
+
+    # A command goes through for ACTIVE bots ...
+    goto = client.post(
+        f"/api/bots/{bot['bot_id']}/commands",
+        json={"action": "goto", "x": 1, "y": 64, "z": -3},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert goto.status_code == 204
+    assert fake_botserver.requests[-1][2] == {"action": "goto", "x": 1.0, "y": 64.0, "z": -3.0}
+
+    bad = client.post(
+        f"/api/bots/{bot['bot_id']}/commands",
+        json={"action": "goto", "x": 1},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert bad.status_code == 400
+
+    # Deleting the account with a running bot is refused.
+    assert client.delete(f"/api/accounts/{account_id}").status_code == 409
+
+    # Another user can neither see nor stop it.
+    login(client, "code-bob")
+    assert client.get("/api/bots").json() == []
+    assert client.get(f"/api/bots/{bot['bot_id']}").status_code == 404
+    assert client.delete(f"/api/bots/{bot['bot_id']}").status_code == 404
+
+    login(client, "code-alice")
+    stopped = client.delete(f"/api/bots/{bot['bot_id']}")
+    assert stopped.status_code == 204
+    assert client.get("/api/bots").json() == []
+    assert fake_botserver.snapshot == {}
+
+
+def test_afk_bot_rejects_commands(client):
+    login(client, "code-alice")
+    account_id = client.get("/api/accounts").json()[0]["id"]
+    bot = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
+        headers={"Origin": "http://frontend.test"},
+    ).json()
+
+    response = client.post(
+        f"/api/bots/{bot['bot_id']}/commands",
+        json={"action": "unfollow"},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert response.status_code == 409
+
+
+def test_botserver_rejection_is_reported(client, fake_botserver):
+    login(client, "code-alice")
+    account_id = client.get("/api/accounts").json()[0]["id"]
+    fake_botserver.fail_next = "kind must be AFK or ACTIVE"
+
+    response = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com"},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert response.status_code == 502
+    assert client.get("/api/bots").json() == []
+
+
+def test_logout_revokes_session(client):
+    login(client, "code-alice")
+    assert client.get("/api/me").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/me").status_code == 401
+
+
+def test_tokens_are_not_stored_in_plaintext(client, app):
+    login(client, "code-alice")
+    connection = sqlite3.connect(app.state.config.db_path)
+    connection.row_factory = sqlite3.Row
+    row = connection.execute("SELECT refresh_token, mc_token FROM accounts").fetchone()
+    connection.close()
+
+    refresh_blob = bytes(row["refresh_token"])
+    mc_blob = bytes(row["mc_token"])
+    assert b"rt:code-alice" not in refresh_blob
+    assert b"mc:code-alice" not in mc_blob

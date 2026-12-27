@@ -1,0 +1,255 @@
+# SPDX-FileCopyrightText: 2026 AFKeeper contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.config import Config  # noqa: E402
+from backend.main import create_app  # noqa: E402
+from backend.microsoft import (  # noqa: E402
+    AuthError,
+    DeviceCode,
+    InvalidGrant,
+    MinecraftProfile,
+    MsaToken,
+)
+
+ORIGIN = {"Origin": "http://frontend.test"}
+ADMIN_EMAIL = "admin@example.com"
+ADMIN_PASSWORD = "correct horse battery staple"
+SETUP_TOKEN = "test-setup-token"
+USER_PASSWORD = "player-password-123"
+
+PROFILES = {
+    "code-alice": ("uuid-alice", "Alice"),
+    "code-bob": ("uuid-bob", "Bob"),
+    "refreshed-alice": ("uuid-alice", "Alice"),
+    "refreshed-bob": ("uuid-bob", "Bob"),
+}
+
+
+class FakeMicrosoft:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        # Which test identity the next device code signs in as.
+        self.identity = "code-alice"
+
+    async def request_device_code(self) -> DeviceCode:
+        self.calls.append("device_code")
+        return DeviceCode(
+            device_code="dev:" + self.identity,
+            user_code="TEST-CODE",
+            verification_uri="https://www.microsoft.com/link",
+            message="To sign in, open the link and enter the code.",
+            expires_in=900,
+            interval=1,
+        )
+
+    async def poll_device_code(self, device_code: str) -> MsaToken | None:
+        self.calls.append("poll")
+        identity = device_code.removeprefix("dev:")
+        if identity.startswith("pending"):
+            return None
+        if identity not in PROFILES:
+            raise AuthError("unknown test device code")
+        return MsaToken(
+            access_token=identity,
+            refresh_token="rt:" + identity,
+            expires_in=3600,
+            source="v1",
+        )
+
+    async def minecraft_profile(self, access_token: str) -> MinecraftProfile:
+        if access_token not in PROFILES:
+            raise AuthError("unknown test access token")
+        uuid, name = PROFILES[access_token]
+        return MinecraftProfile(
+            mc_token="mc:" + access_token,
+            expires_in=86400,
+            uuid=uuid,
+            name=name,
+        )
+
+    async def refresh(self, refresh_token: str) -> MsaToken:
+        self.calls.append("refresh")
+        if refresh_token == "rt:revoked":
+            raise InvalidGrant("sign-in expired")
+        code = refresh_token.removeprefix("rt:")
+        if code not in PROFILES:
+            raise AuthError("unknown test refresh token")
+        return MsaToken(
+            access_token="refreshed-" + code.removeprefix("code-"),
+            refresh_token="rt2:" + code,
+            expires_in=3600,
+            source="v1",
+        )
+
+    async def aclose(self) -> None:
+        pass
+
+
+class FakeBotServer:
+    def __init__(self) -> None:
+        self.connected = True
+        self.features = {"botcraft-auth", "low-health-disconnect"}
+        self.snapshot: dict[str, dict] = {}
+        self.requests: list[tuple[str, str, dict]] = []
+        self.fail_next: str | None = None
+
+    async def start(self) -> None:
+        self.connected = True
+
+    async def stop(self) -> None:
+        self.connected = False
+
+    async def request(
+        self, message_type: str, bot_id: str | None, data=None, timeout=None, login_id=None
+    ) -> dict:
+        self.requests.append((message_type, bot_id, data or {}))
+        if self.fail_next:
+            message, self.fail_next = self.fail_next, None
+            return {"reply_to": "x", "ok": False, "error": message}
+        if message_type == "bot.start":
+            self.snapshot[bot_id] = {
+                "bot_id": bot_id,
+                "kind": data["kind"],
+                "host": data["host"],
+                "port": data["port"],
+                "state": "connecting",
+            }
+        elif message_type == "bot.stop":
+            self.snapshot.pop(bot_id, None)
+        return {"reply_to": "x", "ok": True}
+
+
+@pytest.fixture
+def fake_microsoft() -> FakeMicrosoft:
+    return FakeMicrosoft()
+
+
+@pytest.fixture
+def fake_botserver() -> FakeBotServer:
+    return FakeBotServer()
+
+
+@pytest.fixture
+def app(tmp_path, fake_microsoft, fake_botserver):
+    config = Config(
+        env="test",
+        public_url="http://testserver",
+        frontend_url="http://frontend.test",
+        db_path=str(tmp_path / "test.db"),
+        encryption_key=b"k" * 32,
+        botserver_url="ws://127.0.0.1:1",
+        botserver_token="bot-token",
+        cookie_secure=False,
+        allowed_origins=("http://frontend.test",),
+        auth_start_rate_limit=10_000,
+        password_change_rate_limit=10_000,
+        supervisor_interval_s=3600,
+        microsoft_signin=True,
+        registration_enabled=True,
+        default_preset="full",
+        admin_emails=(ADMIN_EMAIL,),
+        admin_setup_token=SETUP_TOKEN,
+    )
+    return create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def start_microsoft(client: TestClient, mode: str = "login", identity: str | None = None) -> dict:
+    """Start a device-code flow; `identity` picks who signs in with the code."""
+    if identity is not None:
+        client.app.state.microsoft.identity = identity
+    start = client.post("/api/auth/microsoft/start", json={"mode": mode})
+    assert start.status_code == 200, start.text
+    return start.json()
+
+
+def login(client: TestClient, code: str) -> dict:
+    """Run start + poll like the browser would; returns the completed flow."""
+    flow = start_microsoft(client, "login", code)
+    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "complete", done.text
+    return done.json()
+
+
+def setup_admin(
+    client: TestClient,
+    email: str = ADMIN_EMAIL,
+    password: str = ADMIN_PASSWORD,
+    setup_token: str = SETUP_TOKEN,
+    display_name: str = "Admin",
+) -> dict:
+    response = client.post(
+        "/api/auth/setup",
+        json={
+            "email": email,
+            "password": password,
+            "display_name": display_name,
+            "setup_token": setup_token,
+        },
+        headers=ORIGIN,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def sign_in(
+    client: TestClient, email: str = ADMIN_EMAIL, password: str = ADMIN_PASSWORD
+) -> dict:
+    response = client.post(
+        "/api/auth/login",
+        json={"email": email, "password": password},
+        headers=ORIGIN,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def create_invited(client: TestClient, email: str, **fields) -> dict:
+    response = client.post(
+        "/api/admin/users",
+        json={"email": email, **fields},
+        headers=ORIGIN,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def token_from_url(url: str, param: str = "invite") -> str:
+    values = parse_qs(urlparse(url).query).get(param)
+    assert values, f"no {param} token in {url!r}"
+    return values[0]
+
+
+def accept_link(client: TestClient, url: str, password: str = USER_PASSWORD) -> dict:
+    param = "reset" if "reset=" in url else "invite"
+    token = token_from_url(url, param)
+    response = client.post(
+        f"/api/auth/invites/{token}",
+        json={"password": password},
+        headers=ORIGIN,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def session_token(client: TestClient) -> str:
+    token = client.cookies.get("bs_session")
+    assert token
+    return token

@@ -1,0 +1,219 @@
+# Project progress and plan
+
+Last updated: 2026-12-27
+
+This folder is the working record for turning the current private beta into a
+safe, easy-to-host, multi-version bot platform. Update this file when a step
+starts, changes scope, or finishes.
+
+## Current stage
+
+The project is a working private beta.
+
+- **BotServer (C++)**: runs `AFK` and `ACTIVE` bots on Minecraft 26.2. It has
+  follow, unfollow, goto and say commands, low-health disconnect, reconnect,
+  Botcraft device-code sign-in, TLS and optional mutual TLS.
+- **WebBackend (Python/FastAPI)**: owns website users, Minecraft account links,
+  limits, admin tools, sessions and the bot API. It uses SQLite.
+- **Website**: static HTML/CSS/JS served by the backend. It has a landing page,
+  dashboard and admin panel.
+- **Deployment**: Docker Compose for BotServer and WebBackend, generated private
+  TLS certificates, volumes and self-hosting docs.
+- **Tests**: the backend test suite runs offline with a fake Microsoft client
+  and a fake or simulated BotServer.
+
+Done in steps 2-3 (invite-only accounts and admin-managed quotas):
+
+- First admin setup with `ADMIN_SETUP_TOKEN`, invite-only users and an opt-in
+  public registration switch.
+- Admin panel: create users, one-time invite and password reset links, preset
+  or custom limits, disable/enable, session revocation and audit log.
+- Preset and custom limits (accounts, bots, Smart bots) enforced on link,
+  start, command and automatic restore.
+- 70 offline backend tests pass, including the new account and quota tests.
+
+Done in step 1 (legal and project base):
+
+- Neutral project name **AFKeeper**. The old "Botcraft Cloud" brand is gone
+  from the website, API title and docs. Botcraft is credited as the upstream
+  library only. AFKeeper is not affiliated with Botcraft, Mojang or Microsoft.
+- Root GPLv3 `LICENSE` (`GPL-3.0-only`), `NOTICE`, `README.md`, `SECURITY.md`
+  and `CONTRIBUTING.md`. Own source files carry SPDX headers.
+- Local Botcraft changes are a patch (`BotServer/patches/botcraft-local-changes.patch`)
+  with a modification notice in each changed file and `Botcraft/MODIFICATIONS.md`.
+- `botcraft.lock` pins Botcraft commit
+  `3e54657a3ccd250657c887baa46a0e43cb0515bf`; `scripts/fetch-botcraft.sh`
+  fetches that commit, checks an existing checkout and applies the patch.
+- Python dependencies are pinned in `WebBackend/requirements.txt`,
+  `requirements.lock` and `requirements-dev.txt`; the Dockerfile installs the
+  lock.
+- Git repository with `.gitignore`, `.gitattributes` and an initial commit.
+- CI workflow `.github/workflows/ci.yml`: backend tests on Python 3.10 and
+  3.12, BotServer build, Docker image builds and CycloneDX SBOM artifacts
+  (repository with Botcraft, plus both images). It has not run on GitHub yet
+  (no remote exists).
+
+Main gaps at the start of this plan:
+
+1. BotServer is built for one Minecraft version. Botcraft lists 52 versions
+   (1.12.2 to 26.3), but only 26.2 is built and verified.
+2. Microsoft sign-in uses Botcraft's client ID. Website sign-in by device code
+   can be phished. Public use needs an approved Minecraft app ID.
+3. Users self-register and get one of two fixed tiers. Admins cannot create
+   users, invite them, disable them, reset passwords or set custom limits.
+4. `AFK` and `ACTIVE` both use the full behaviour client. Smart bots have only
+   four commands.
+5. The setup is self-hostable, but not one-command. Mutual TLS is optional.
+6. There is no root license, README, CI or release process.
+
+## Accepted decisions
+
+### Account setup system
+
+- Accounts are **invite-only by default**. Public registration is an opt-in
+  setting and never grants admin rights.
+- The first admin is created with a one-time setup flow and the
+  `ADMIN_SETUP_TOKEN`. `ADMIN_EMAILS`, when set, is an allowlist for the first
+  admin setup, not an automatic promotion list.
+- An admin creates a user from the Admin panel. The server returns a one-time
+  invite link. The admin sends it directly to the user. No email server is
+  needed.
+- The invite link expires after `INVITE_TTL_HOURS` (default 24 hours), works
+  once, and is stored only as a SHA-256 hash.
+- The user opens the invite link, sets a password, and is signed in.
+- An admin can change a user's admin role and limits, disable or enable the
+  user, create a new invite, send a password reset link, and sign out all of
+  the user's sessions. Admins cannot disable, reset or demote themselves.
+- The system always keeps at least one active admin.
+- Limits use presets plus per-user overrides:
+  - `max_accounts`: linked Minecraft accounts
+  - `max_bots`: total running bots
+  - `max_smart_bots`: how many of those may be Smart bots
+- Presets: Starter (3 accounts, 3 bots, 0 Smart), Standard (10 accounts,
+  6 bots, 2 Smart), Full (20 accounts, 10 bots, 10 Smart). Custom values are
+  allowed. `max_smart_bots` cannot be higher than `max_bots`.
+- Smart commands need at least one Smart bot slot. `AFK` is the connection
+  bot for now. The full `CONNECTION` / `SMART` rename comes with the bot-kind
+  step.
+- Limits are checked in one place: account linking, starting a bot, Smart
+  commands, and automatic bot restore. Lowering a limit does not kill running
+  bots. Disabling a user stops their bots.
+- Every admin change is written to an audit log without passwords or tokens.
+- Website Microsoft sign-in is off by default. Local email + password is the
+  default login.
+
+### Minecraft workers
+
+Botcraft chooses the Minecraft version when it is compiled. One BotServer
+binary cannot speak several protocols. BotServer also uses chat packets that
+do not exist before 1.19, so the current code cannot build for 1.18.2 or older.
+
+Accepted design:
+
+- Keep a small control plane. It stores users, servers, bots and schedules
+  work.
+- Build one worker image per Minecraft version. Each image has Botcraft and
+  assets for that one version.
+- Start workers when needed and stop them after an idle period.
+- Route each bot to a worker that matches its exact Minecraft version.
+- Use version adapters for chat, disconnect, health and reconnect events.
+- Keep token storage in one auth service. Workers get short-lived Minecraft
+  access tokens. Workers must not share Botcraft's mutable cache file.
+- A worker crash must not stop bots on other versions. For untrusted users,
+  isolate Smart bots further because Botcraft can terminate a process on a
+  packet-thread exception.
+- First test wave: 8-10 popular versions (for example 1.12.2, 1.16.5, 1.18.2,
+  1.19.4, 1.20.1, 1.20.4, 1.21.1, 1.21.4, 1.21.8, 26.2/26.3). Expand to all 52
+  after CI builds and live tests pass.
+- The UI shows each version as Tested, Built but untested, or Not supported.
+  Never claim support without test evidence.
+
+## Ten-step plan
+
+| Step | Work | Status |
+|---|---|---|
+| 1 | Legal and project base: GPLv3 root license, neutral name, README, NOTICE, SECURITY, CONTRIBUTING, git, CI, pinned dependencies | Done |
+| 2 | Invite-only accounts: first admin setup, admin-created users, one-time invite links, disable/enable, reset links, session revocation, last-admin guard, audit log | Done |
+| 3 | Admin-managed quotas: presets and per-user limits, enforced on link, start, command and restore | Done |
+| 4 | Real bot kinds: light connection-only bot and full Smart bot, capability reporting, cancellable commands | Not started |
+| 5 | Safe Minecraft sign-in: one auth service, approved app ID, browser PKCE, encrypted tokens and atomic cache | Not started |
+| 6 | Version workers: scheduler, on-demand worker images, version adapters, isolated processes, central token handoff | Not started |
+| 7 | Version matrix: CI images and live vanilla tests, version picker and honest support labels | Not started |
+| 8 | Isolation and abuse hardening: block internal targets, mTLS by default, strict CSP, non-root containers, persistent rate limits | Not started |
+| 9 | One-command self-hosting: Compose with Caddy, setup wizard, health checks, backup/restore, LAN mode | Not started |
+| 10 | Open-source UX and v0.1 release: onboarding, docs, screenshots, changelog, install testing | Not started |
+
+Run steps 1-4 before inviting users. Run steps 5-7 before promising public
+Microsoft sign-in or multi-version support. Run steps 8-9 before public
+internet exposure.
+
+## Notes for the next steps
+
+- Step 4 should rename `AFK` to the connection bot and `ACTIVE` to Smart in the
+  API and database, with aliases during migration. Until then the UI calls
+  `ACTIVE` "Smart" in limits so the meaning is clear.
+- Step 5 needs calendar time for the Minecraft app allowlist review. Start it
+  early. Private self-hosting may keep Botcraft's upstream app ID behind an
+  explicit warning flag.
+- Step 6 should not share `botcraft_cached_credentials.json` between workers.
+  Botcraft reads and writes it without locking or atomic replace.
+- Keep the single-backend-process rule until rate limits, locks and flows move
+  to a shared store.
+
+## Progress log
+
+- **2026-12-26**: Created this progress folder. Recorded the current stage, the
+  ten-step plan, and the accepted account and worker designs. Started the
+  invite-only account system and admin-managed quotas.
+- **2026-12-26**: Finished steps 2 and 3.
+  - New `backend/plans.py` presets (Starter 3/3/0, Standard 10/6/2, Full
+    20/10/10) and custom limits 0-1000; `max_smart_bots <= max_bots`.
+  - New `backend/audit.py` and `backend/user_tokens.py` (hashed one-time
+    invite/reset links, `INVITE_TTL_HOURS`).
+  - `backend/users.py` now stores status, preset and limits. Added setup,
+    create, disable, enable, revoke and update flows with a last-admin guard.
+  - Database schema version 4 adds `user_tokens` and `audit_log`; old tier
+    rows migrate to presets.
+  - New API routes: `/api/auth/setup`, `/api/auth/invites/{token}`, admin user
+    create/update/disable/enable/invite/reset-password/revoke-sessions.
+  - Quotas enforced in account linking, bot start, Smart commands and
+    automatic restore. Disabling a user stops their bots.
+  - Website: first-admin setup card, one-time link card, new Admin panel
+    (create user, limits, actions, audit log), plan-based header and start
+    form. Admin panel no longer auto-refreshes.
+  - Updated tests: 70 pass. Updated env templates, README and TESTING docs.
+  - Checked the demo stack in a browser: setup, create user, invite accept,
+    account link, Smart bot start, `say` command, limit edit, custom limits,
+    reset link, disable (bot stopped) and enable.
+  - Admin self-protection: admins cannot disable, reset, invite or demote
+    themselves from the Admin panel. Use Settings to change your own password.
+    A preset change in the Admin panel fills the limit boxes with that preset's
+    values.
+  - Not done yet: steps 4-10 (bot kinds, sign-in, version workers, hardening,
+    self-hosting, release).
+- **2026-12-27**: Finished step 1 (legal and project base).
+  - Renamed the product to AFKeeper in the website, API title and docs.
+  - Added root `LICENSE` (GPLv3 only, verbatim from gnu.org), `NOTICE`,
+    `README.md`, `SECURITY.md` and `CONTRIBUTING.md`; SPDX headers in own
+    source files; copyright, license and Botcraft credit line in the website
+    footer; MIT text for nlohmann/json in
+    `BotServer/third_party/nlohmann/LICENSE.MIT`; `LICENSE` and `NOTICE`
+    copied into the BotServer image.
+  - Stored local Botcraft changes as a patch, added a modification notice
+    to the five changed Botcraft files, added `Botcraft/MODIFICATIONS.md`,
+    added `botcraft.lock` with the pinned commit
+    `3e54657a3ccd250657c887baa46a0e43cb0515bf`, and added
+    `scripts/fetch-botcraft.sh` to fetch that commit, verify an existing
+    checkout and apply the patch.
+  - Pinned Python dependencies (`requirements.txt`, `requirements.lock`,
+    `requirements-dev.txt`); the WebBackend Dockerfile installs the lock.
+  - Created the root git repository with `.gitignore` and `.gitattributes`,
+    and made the initial commit. No remote and nothing pushed.
+  - Added `.github/workflows/ci.yml`: backend tests (Python 3.10 and 3.12),
+    BotServer build, Docker image builds, and CycloneDX SBOM artifacts for
+    the repository (with Botcraft) and both images. Base Docker images are
+    pinned by digest.
+  - Checked locally: 70 backend tests pass with the pinned lock on Python
+    3.10; Linux Python 3.12 wheels exist for all pins; JS syntax check;
+    the Botcraft patch applies and reverses cleanly on a fresh checkout;
+    the CI YAML parses. Docker and GitHub CI were not run here.

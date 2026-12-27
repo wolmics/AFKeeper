@@ -1,0 +1,271 @@
+# SPDX-FileCopyrightText: 2026 AFKeeper contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Runtime configuration, loaded once from environment variables."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import plans
+
+
+class ConfigError(RuntimeError):
+    """Raised when the environment is not usable; the message says how to fix it."""
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as error:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from error
+
+
+def _split(value: str) -> tuple[str, ...]:
+    return tuple(part.strip().rstrip("/") for part in value.split(",") if part.strip())
+
+
+def parse_encryption_key(raw: str) -> bytes:
+    """Accept 32 bytes as base64 or hex; explain how to generate a key on failure."""
+    value = raw.strip()
+    candidates = []
+    try:
+        candidates.append(base64.b64decode(value, validate=True))
+    except (binascii.Error, ValueError):
+        pass
+    try:
+        candidates.append(bytes.fromhex(value))
+    except ValueError:
+        pass
+
+    for candidate in candidates:
+        if len(candidate) == 32:
+            return candidate
+
+    raise ConfigError(
+        "TOKEN_ENCRYPTION_KEY must be 32 bytes (base64 or hex). Generate one with:\n"
+        "  python -c \"import base64,os;print(base64.b64encode(os.urandom(32)).decode())\""
+    )
+
+
+@dataclass(frozen=True)
+class Config:
+    env: str = "dev"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    public_url: str = "http://127.0.0.1:8000"
+    frontend_url: str = "http://127.0.0.1:5173"
+    cookie_secure: bool = False
+    session_ttl_days: int = 30
+    db_path: str = "data/backend.db"
+
+    encryption_key: bytes = b""
+    # Microsoft website sign-in is opt-in. Local email + password is the default.
+    microsoft_signin: bool = False
+
+    # Reverse proxy addresses trusted for X-Forwarded-For / -Proto (uvicorn).
+    forwarded_allow_ips: str = "127.0.0.1"
+
+    botserver_url: str = "ws://127.0.0.1:8765"
+    botserver_token: str = ""
+    botserver_ca_file: str | None = None
+    botserver_client_cert: str | None = None
+    botserver_client_key: str | None = None
+    botserver_allow_insecure_remote: bool = False
+    botserver_request_timeout_s: int = 30
+
+    auto_restore_bots: bool = False
+    token_refresh_margin_s: int = 600
+    supervisor_interval_s: int = 60
+    auth_start_rate_limit: int = 30
+    password_change_rate_limit: int = 10
+
+    default_preset: str = "starter"
+    invite_ttl_hours: int = 24
+    registration_enabled: bool = False
+    password_min_length: int = 10
+    admin_emails: tuple[str, ...] = field(default_factory=tuple)
+    admin_setup_token: str = ""
+
+    botcraft_auth: bool = True
+    botcraft_login_ttl_s: int = 900
+
+    serve_web: bool = True
+    demo_mode: bool = False
+    tls_certfile: str | None = None
+    tls_keyfile: str | None = None
+    log_level: str = "info"
+
+    allowed_origins: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def microsoft_configured(self) -> bool:
+        return self.microsoft_signin
+
+    def origin_list(self) -> list[str]:
+        origins = list(self.allowed_origins) or list(_split(self.frontend_url))
+        if self.public_url:
+            origins.append(self.public_url.rstrip("/"))
+        # Keep insertion order, drop duplicates.
+        seen: set[str] = set()
+        result: list[str] = []
+        for origin in origins:
+            if origin and origin not in seen:
+                seen.add(origin)
+                result.append(origin)
+        return result
+
+
+def load_config() -> Config:
+    demo_mode = _bool("DEMO_MODE", False)
+    public_url = os.environ.get("PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/")
+    # Default to the bundled website, which is served by this same process.
+    frontend_url = os.environ.get("FRONTEND_URL", public_url).rstrip("/")
+
+    cookie_secure = _bool("COOKIE_SECURE", public_url.startswith("https://"))
+
+    raw_key = os.environ.get("TOKEN_ENCRYPTION_KEY", "")
+    if not raw_key:
+        raise ConfigError(
+            "TOKEN_ENCRYPTION_KEY is not set. It encrypts stored Minecraft tokens.\n"
+            "Generate one with:\n"
+            "  python -c \"import base64,os;print(base64.b64encode(os.urandom(32)).decode())\""
+        )
+
+    db_path = os.environ.get("DB_PATH", "data/backend.db")
+    Path(db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+
+    botserver_url = os.environ.get("BOTSERVER_URL", "ws://127.0.0.1:8765").strip()
+    botserver_token = os.environ.get("BOTSERVER_TOKEN", "").strip()
+    if demo_mode and not botserver_token:
+        # Demo mode never opens a BotServer connection; satisfy the guard.
+        botserver_token = "demo-mode"
+
+    serve_web = _bool("SERVE_WEB", _bool("SERVE_DEMO", True))
+
+    config = Config(
+        env=os.environ.get("APP_ENV", "dev").strip().lower(),
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=_int("PORT", 8000),
+        public_url=public_url,
+        frontend_url=frontend_url,
+        cookie_secure=cookie_secure,
+        session_ttl_days=_int("SESSION_TTL_DAYS", 30),
+        db_path=db_path,
+        encryption_key=parse_encryption_key(raw_key),
+        microsoft_signin=_bool("MICROSOFT_SIGNIN", False),
+        forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1").strip()
+        or "127.0.0.1",
+        botserver_url=botserver_url,
+        botserver_token=botserver_token,
+        botserver_ca_file=os.environ.get("BOTSERVER_CA_FILE") or None,
+        botserver_client_cert=os.environ.get("BOTSERVER_CLIENT_CERT_FILE") or None,
+        botserver_client_key=os.environ.get("BOTSERVER_CLIENT_KEY_FILE") or None,
+        botserver_allow_insecure_remote=_bool("BOTSERVER_ALLOW_INSECURE_REMOTE", False),
+        botserver_request_timeout_s=_int("BOTSERVER_REQUEST_TIMEOUT_S", 30),
+        auto_restore_bots=_bool("AUTO_RESTORE_BOTS", False),
+        token_refresh_margin_s=_int("TOKEN_REFRESH_MARGIN_S", 600),
+        supervisor_interval_s=_int("SUPERVISOR_INTERVAL_S", 60),
+        auth_start_rate_limit=_int("AUTH_START_RATE_LIMIT", 30),
+        password_change_rate_limit=_int("PASSWORD_CHANGE_RATE_LIMIT", 10),
+        default_preset=os.environ.get("DEFAULT_PRESET", plans.DEFAULT_PRESET).strip().lower(),
+        invite_ttl_hours=_int("INVITE_TTL_HOURS", 24),
+        registration_enabled=_bool("REGISTRATION_ENABLED", False),
+        password_min_length=_int("PASSWORD_MIN_LENGTH", 10),
+        admin_emails=tuple(
+            part.strip().lower()
+            for part in os.environ.get("ADMIN_EMAILS", "").split(",")
+            if part.strip()
+        ),
+        admin_setup_token=os.environ.get("ADMIN_SETUP_TOKEN", "").strip(),
+        botcraft_auth=_bool("BOTCRAFT_AUTH", True),
+        botcraft_login_ttl_s=_int("BOTCRAFT_LOGIN_TTL_S", 900),
+        serve_web=serve_web,
+        demo_mode=demo_mode,
+        tls_certfile=os.environ.get("TLS_CERTFILE") or None,
+        tls_keyfile=os.environ.get("TLS_KEYFILE") or None,
+        log_level=os.environ.get("LOG_LEVEL", "info").strip().lower(),
+        allowed_origins=_split(os.environ.get("ALLOWED_ORIGINS", "")),
+    )
+    validate(config)
+    return config
+
+
+def is_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
+def validate(config: Config) -> None:
+    if config.env == "production":
+        if is_loopback(config.public_url):
+            raise ConfigError(
+                "APP_ENV=production needs PUBLIC_URL set to your public address "
+                "(for example https://bots.example.com), not a loopback URL"
+            )
+        if not config.admin_setup_token:
+            raise ConfigError(
+                "ADMIN_SETUP_TOKEN is not set with APP_ENV=production: "
+                "set a random secret so only you can create the first admin"
+            )
+
+    if config.demo_mode:
+        if config.env == "production":
+            raise ConfigError(
+                "DEMO_MODE uses simulated Minecraft accounts and must not run with "
+                "APP_ENV=production"
+            )
+        if not is_loopback(config.public_url):
+            raise ConfigError(
+                "DEMO_MODE simulates Minecraft accounts and bots, so PUBLIC_URL must "
+                "be loopback (http://127.0.0.1:8000 or http://localhost:8000)"
+            )
+
+    if config.default_preset not in plans.PRESETS:
+        raise ConfigError(
+            "DEFAULT_PRESET must be one of: " + ", ".join(plans.PRESETS)
+        )
+    if not 1 <= config.invite_ttl_hours <= 168:
+        raise ConfigError("INVITE_TTL_HOURS must be between 1 and 168")
+    if config.password_min_length < 8:
+        raise ConfigError("PASSWORD_MIN_LENGTH must be at least 8")
+    if config.password_change_rate_limit < 1:
+        raise ConfigError("PASSWORD_CHANGE_RATE_LIMIT must be at least 1")
+
+    parsed = urlparse(config.botserver_url)
+    if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
+        raise ConfigError(f"BOTSERVER_URL must be ws:// or wss://, got {config.botserver_url!r}")
+    if parsed.scheme == "ws" and not is_loopback(config.botserver_url) \
+            and not config.botserver_allow_insecure_remote:
+        raise ConfigError(
+            "Refusing to send the bot server token over plaintext ws:// to "
+            f"{parsed.hostname}. Use wss:// (BotServer TLS) or, for a trusted private "
+            "network only, set BOTSERVER_ALLOW_INSECURE_REMOTE=true."
+        )
+    if bool(config.botserver_client_cert) != bool(config.botserver_client_key):
+        raise ConfigError(
+            "BOTSERVER_CLIENT_CERT_FILE and BOTSERVER_CLIENT_KEY_FILE must be set together "
+            "(mutual TLS), or both left empty."
+        )
+    if not config.botserver_token:
+        raise ConfigError(
+            "BOTSERVER_TOKEN is not set. Run BotServer with --token <random string> and set "
+            "the same value here; without it any local process can control the bots."
+        )
+    if config.cookie_secure is False and config.public_url.startswith("https://"):
+        raise ConfigError("PUBLIC_URL is https but COOKIE_SECURE is false.")
