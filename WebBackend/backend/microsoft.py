@@ -1,33 +1,40 @@
 # SPDX-FileCopyrightText: 2026 AFKeeper contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Microsoft device-code sign-in and the Xbox Live -> Minecraft token exchange.
+"""Microsoft sign-in and the Xbox Live -> Minecraft token exchange.
 
-This module uses Microsoft's public device-code flow with the same public client
-id as Botcraft (the Minecraft launcher client). It needs no Azure app
-registration, no client secret and no redirect URI: the backend asks Microsoft
-for a code, the user enters it at microsoft.com/link, and the backend polls the
-token endpoint until the sign-in is done.
+The normal path is OAuth 2.0 Authorization Code with PKCE (S256) against an
+approved Microsoft app (`MS_CLIENT_ID`, optional secret, tenant and redirect
+URI). The backend builds the browser URL, stores only the hashed OAuth state
+and an encrypted verifier, and exchanges the one-time code on the callback.
 
-The refresh token this flow returns belongs to the public client, so it is
-refreshed against login.live.com (the same endpoint Botcraft uses).
+The legacy fallback uses Botcraft's public client id with the device-code flow.
+It needs no Azure app or redirect URI, but it is phishable and is allowed only
+for private self-hosting behind `MS_ALLOW_BOTCRAFT_CLIENT_ID=true`. Refresh
+tokens from that client are refreshed on login.live.com.
 
-Nothing in this module logs or includes a token in an exception message.
+Nothing in this module logs or includes a token, code or verifier in an
+exception message.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import time
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 import httpx
 
-DEVICE_CODE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
-TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+from .config import BOTCRAFT_CLIENT_ID
+
+PUBLIC_CLIENT_ID = BOTCRAFT_CLIENT_ID
+AUTHORITY_HOST = "https://login.microsoftonline.com"
+DEVICE_CODE_URL = AUTHORITY_HOST + "/consumers/oauth2/v2.0/devicecode"
+TOKEN_URL = AUTHORITY_HOST + "/consumers/oauth2/v2.0/token"
 LIVE_REFRESH_URL = "https://login.live.com/oauth20_token.srf"
-# Botcraft's public client id; the same value Minecraft's launcher uses.
-PUBLIC_CLIENT_ID = "a0ad834d-e78a-4881-87f6-390aa0f4b283"
 DEFAULT_SCOPE = "XboxLive.signin offline_access"
 DEFAULT_VERIFICATION_URI = "https://www.microsoft.com/link"
 
@@ -68,7 +75,9 @@ class MsaToken:
     access_token: str
     refresh_token: str
     expires_in: int
-    source: str = "v1"  # public client tokens, refreshed on login.live.com
+    # "pkce": approved app token, refreshed on the v2 tenant endpoint.
+    # "v1": legacy Botcraft public client token, refreshed on login.live.com.
+    source: str = "v1"
 
 
 @dataclass(frozen=True)
@@ -84,17 +93,90 @@ def _short(value: object, limit: int = 300) -> str:
     return text[:limit]
 
 
+def pkce_challenge(verifier: str) -> str:
+    """S256 code challenge for a PKCE verifier."""
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
 class MicrosoftAuth:
     def __init__(
         self,
+        *,
+        client_id: str = "",
+        client_secret: str = "",
+        tenant: str = "consumers",
+        redirect_uri: str = "",
         scope: str = DEFAULT_SCOPE,
+        legacy_device: bool = False,
         http: httpx.AsyncClient | None = None,
     ) -> None:
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.tenant = tenant or "consumers"
+        self.redirect_uri = redirect_uri
         self.scope = scope
+        self.legacy_device = legacy_device or not client_id
         self._http = http or httpx.AsyncClient(timeout=30.0)
 
+    @property
+    def mode(self) -> str:
+        if self.client_id and not self.legacy_device:
+            return "pkce"
+        return "device"
+
+    @property
+    def authority(self) -> str:
+        return f"{AUTHORITY_HOST}/{self.tenant}/oauth2/v2.0"
+
+    @property
+    def token_url(self) -> str:
+        return self.authority + "/token"
+
+    def build_authorization_url(
+        self, *, state: str, code_challenge: str, redirect_uri: str
+    ) -> str:
+        if not self.client_id or self.legacy_device:
+            raise AuthError("this server is not configured for browser sign-in")
+        params = {
+            "client_id": self.client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "response_mode": "query",
+            "scope": self.scope,
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "prompt": "select_account",
+        }
+        return self.authority + "/authorize?" + urlencode(params)
+
+    async def exchange_code(self, code: str, code_verifier: str) -> MsaToken:
+        """Exchange a one-time authorization code and PKCE verifier for tokens."""
+        data = {
+            "client_id": self.client_id,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": self.redirect_uri,
+            "code_verifier": code_verifier,
+            "scope": self.scope,
+        }
+        if self.client_secret:
+            data["client_secret"] = self.client_secret
+        body = await self._post_form(self.token_url, data)
+        error = body.get("error")
+        if error:
+            if error == "invalid_grant":
+                raise AuthError(
+                    "the Microsoft sign-in expired or was already used; start again"
+                )
+            raise AuthError(
+                f"Microsoft sign-in failed: {error}: {_short(body.get('error_description', ''))}"
+            )
+        return self._msa_from_response(body, source="pkce")
+
     async def request_device_code(self) -> DeviceCode:
-        """Ask Microsoft for a device code the user can enter in a browser."""
+        """Ask Microsoft for a device code (legacy Botcraft public app only)."""
         body = await self._post_form(
             DEVICE_CODE_URL, {"client_id": PUBLIC_CLIENT_ID, "scope": self.scope}
         )
@@ -111,7 +193,7 @@ class MicrosoftAuth:
         )
 
     async def poll_device_code(self, device_code: str) -> MsaToken | None:
-        """Check a pending device sign-in.
+        """Check a pending legacy device sign-in.
 
         Returns None while the user has not finished signing in yet. Raises
         AuthError when the code expired, was declined or another error occurred.
@@ -127,15 +209,32 @@ class MicrosoftAuth:
         if error in {"authorization_pending", "slow_down"}:
             return None
         if error == "expired_token":
-            raise AuthError("the Microsoft sign-in code expired; start again")
+            raise AuthError("the Microsoft sign-in expired; start again")
         if error in {"authorization_declined", "access_denied"}:
             raise AuthError("the Microsoft sign-in was declined")
         if error == "bad_verification_code":
             raise AuthError("the Microsoft sign-in code is not valid; start again")
         return self._msa_from_response(body, source="v1")
 
-    async def refresh(self, refresh_token: str) -> MsaToken:
-        """Refresh a token from the public device-code client."""
+    async def refresh(self, refresh_token: str, source: str = "v1") -> MsaToken:
+        """Refresh a stored MSA token using the client that issued it."""
+        if source == "pkce":
+            if not self.client_id or self.legacy_device:
+                raise InvalidGrant(
+                    "this server no longer has the Microsoft app that issued this sign-in; "
+                    "the account has to sign in again"
+                )
+            data = {
+                "client_id": self.client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "scope": self.scope,
+            }
+            if self.client_secret:
+                data["client_secret"] = self.client_secret
+            body = await self._post_form(self.token_url, data)
+            return self._msa_from_response(body, source="pkce")
+
         data = {
             "client_id": PUBLIC_CLIENT_ID,
             "grant_type": "refresh_token",
@@ -269,7 +368,7 @@ class MicrosoftAuth:
             code = body.get("error") if isinstance(body, dict) else None
             if code:
                 # The OAuth error payload is useful; make sure no request
-                # parameters (which could contain the device code) are echoed.
+                # parameters (which could contain codes or verifiers) are echoed.
                 return body
             raise AuthError(
                 f"service returned HTTP {response.status_code}: {_short(response.text)}"

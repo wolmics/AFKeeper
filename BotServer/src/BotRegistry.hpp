@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "BotAuth.hpp"
 #include "BotInstance.hpp"
 
 #include <nlohmann/json.hpp>
@@ -20,7 +19,7 @@ namespace botserver
     class BotRegistry
     {
     public:
-        BotRegistry(EventBus& bus, int default_reconnect_delay_s, bool botcraft_auth);
+        BotRegistry(EventBus& bus, int default_reconnect_delay_s);
         ~BotRegistry();
 
         BotRegistry(const BotRegistry&) = delete;
@@ -39,7 +38,6 @@ namespace botserver
 
         EventBus& bus_;
         const int default_reconnect_delay_s_;
-        BotAuth auth_;
 
         mutable std::mutex mutex_;
         std::map<std::string, std::shared_ptr<BotInstance>> bots_;

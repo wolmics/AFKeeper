@@ -9,7 +9,13 @@ from fastapi.testclient import TestClient
 
 from backend.config import Config
 from backend.main import create_app
-from conftest import login, start_microsoft
+from conftest import (
+    callback,
+    callback_state,
+    complete_microsoft,
+    login,
+    start_microsoft,
+)
 
 
 def test_demo_page_and_assets_are_served(client):
@@ -19,6 +25,15 @@ def test_demo_page_and_assets_are_served(client):
     # The page shows the license notice and credits Botcraft.
     assert "GNU GPL v3" in page.text
     assert "Built with" in page.text
+    # Step 5: one Microsoft sign-in service, no Botcraft cache linking UI.
+    assert "Safe Microsoft sign-in" in page.text
+    assert "Authorization Code + PKCE" in page.text
+    assert "add-account" in page.text
+    assert "microsoft-login-hint" in page.text
+    assert "add-botcraft" not in page.text
+    assert "add-microsoft" not in page.text
+    assert "botcraft-auth" not in page.text
+    assert "botcraft-note" not in page.text
     assert client.get("/app.js").status_code == 200
     assert client.get("/style.css").status_code == 200
     # The static mount must not shadow the API or its docs.
@@ -29,19 +44,23 @@ def test_demo_page_and_assets_are_served(client):
 def test_login_creates_session_and_account(client):
     flow = start_microsoft(client, "login", "code-alice")
     assert flow["status"] == "pending"
-    assert flow["user_code"] == "TEST-CODE"
-    assert flow["verification_uri"] == "https://www.microsoft.com/link"
+    assert flow["mode"] == "login"
+    assert flow["auth_mode"] == "pkce"
+    assert flow["user_code"] == ""
     assert "device_code" not in flow
+    assert flow["authorization_url"].startswith("https://login.microsoftonline.example/authorize?")
+    assert "code_challenge_method=S256" in flow["authorization_url"]
+    assert client.cookies.get("ms_oauth")
 
-    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
-    assert done.status_code == 200, done.text
-    assert done.json()["status"] == "complete"
+    done = complete_microsoft(client, flow, "code-alice")
+    assert done["status"] == "complete"
 
     me = client.get("/api/me")
     assert me.status_code == 200, me.text
     body = me.json()
     assert len(body["accounts"]) == 1
     assert body["accounts"][0]["mc_name"] == "Alice"
+    assert body["accounts"][0]["auth_source"] == "pkce"
     assert "mc_token" not in body["accounts"][0]
 
 
@@ -59,12 +78,20 @@ def test_cancelled_flow_is_deleted(client):
     assert client.get("/api/me").status_code == 401
 
 
-def test_pending_flow_stays_pending_until_user_signs_in(client, fake_microsoft):
-    flow = start_microsoft(client, "login", "pending-alice")
-    assert client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()["status"] == "pending"
+def test_pkce_flow_stays_pending_until_the_callback(client, fake_microsoft):
+    flow = start_microsoft(client, "login", "code-alice")
+    for _ in range(2):
+        polled = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+        assert polled.status_code == 200, polled.text
+        assert polled.json()["status"] == "pending"
     assert client.get("/api/me").status_code == 401
-    # The server throttles the poll to the code's interval.
-    assert fake_microsoft.calls.count("poll") == 1
+    # Polling never exchanges or completes a PKCE flow.
+    assert "exchange" not in fake_microsoft.calls
+    assert "poll" not in fake_microsoft.calls
+
+    done = complete_microsoft(client, flow, "code-alice")
+    assert done["status"] == "complete"
+    assert client.get("/api/me").status_code == 200
 
 
 def test_expired_flow_reports_an_error(client, app):
@@ -77,6 +104,12 @@ def test_expired_flow_reports_an_error(client, app):
     done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
     assert done.json()["status"] == "error"
     assert "expired" in done.json()["error"]
+    assert client.get("/api/me").status_code == 401
+
+    # A callback for an expired flow redirects to the flow but sets no session.
+    late = callback(client, flow, "code-alice")
+    assert late.status_code == 303
+    assert f"ms_flow={flow['flow_id']}" in late.headers["location"]
     assert client.get("/api/me").status_code == 401
 
 
@@ -113,9 +146,10 @@ def test_link_requires_session(client):
 def test_link_second_account_to_same_user(client):
     login(client, "code-alice")
     flow = start_microsoft(client, "link", "code-bob")
-    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
-    assert done.json()["status"] == "complete"
-    assert done.json()["account_id"]
+    assert flow["mode"] == "link" and flow["auth_mode"] == "pkce"
+    done = complete_microsoft(client, flow, "code-bob")
+    assert done["status"] == "complete"
+    assert done["account_id"]
 
     me = client.get("/api/me").json()
     assert {account["mc_name"] for account in me["accounts"]} == {"Alice", "Bob"}

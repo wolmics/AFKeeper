@@ -7,7 +7,14 @@ import base64
 
 import pytest
 
-from backend.config import ConfigError, Config, load_config, parse_encryption_key, validate
+from backend.config import (
+    BOTCRAFT_CLIENT_ID,
+    Config,
+    ConfigError,
+    load_config,
+    parse_encryption_key,
+    validate,
+)
 from backend.plans import PRESETS
 
 
@@ -98,7 +105,9 @@ def test_loaded_defaults_are_invite_only_and_password_first(tmp_path, monkeypatc
         "REGISTRATION_ENABLED", "MICROSOFT_SIGNIN", "DEFAULT_PRESET",
         "INVITE_TTL_HOURS", "ADMIN_EMAILS", "ADMIN_SETUP_TOKEN", "APP_ENV",
         "DEMO_MODE", "PUBLIC_URL", "FRONTEND_URL", "BOTSERVER_URL",
-        "BOTSERVER_TOKEN", "DB_PATH",
+        "BOTSERVER_TOKEN", "DB_PATH", "MS_CLIENT_ID", "MS_CLIENT_SECRET",
+        "MS_TENANT", "MS_REDIRECT_URI", "MS_ALLOW_BOTCRAFT_CLIENT_ID",
+        "MS_FLOW_TTL_S",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", base64.b64encode(b"k" * 32).decode())
@@ -108,5 +117,79 @@ def test_loaded_defaults_are_invite_only_and_password_first(tmp_path, monkeypatc
     config = load_config()
     assert config.registration_enabled is False
     assert config.microsoft_signin is False
+    assert config.ms_client_id == ""
+    assert config.ms_allow_botcraft_client_id is False
+    assert config.auth_mode is None
+    assert config.microsoft_configured is False
+    assert config.ms_tenant == "consumers"
+    assert config.ms_redirect == "http://127.0.0.1:8000/api/auth/microsoft/callback"
     assert config.default_preset == "starter"
     assert config.invite_ttl_hours == 24
+
+
+def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
+    key = b"k" * 32
+    base = dict(
+        botserver_token="s",
+        encryption_key=key,
+        public_url="http://127.0.0.1:8000",
+        cookie_secure=False,
+    )
+
+    # Turning the button on without any Microsoft app is a config error.
+    with pytest.raises(ConfigError, match="MS_CLIENT_ID"):
+        validate(Config(microsoft_signin=True, **base))
+
+    # Botcraft's public app ID is refused without the explicit private flag.
+    with pytest.raises(ConfigError, match="MS_ALLOW_BOTCRAFT_CLIENT_ID"):
+        validate(Config(ms_client_id=BOTCRAFT_CLIENT_ID, microsoft_signin=True, **base))
+
+    # Private self-hosting can opt into the legacy device-code fallback.
+    legacy = Config(
+        ms_allow_botcraft_client_id=True,
+        microsoft_signin=True,
+        **base,
+    )
+    validate(legacy)
+    assert legacy.auth_mode == "device"
+    assert legacy.microsoft_configured is True
+
+    # The same flag with Botcraft's ID also stays in legacy device mode.
+    validate(Config(
+        ms_client_id=BOTCRAFT_CLIENT_ID,
+        ms_allow_botcraft_client_id=True,
+        microsoft_signin=True,
+        **base,
+    ))
+
+    approved = Config(
+        ms_client_id="11111111-2222-3333-4444-555555555555",
+        ms_redirect_uri="http://127.0.0.1:8000/api/auth/microsoft/callback",
+        microsoft_signin=True,
+        **base,
+    )
+    validate(approved)
+    assert approved.auth_mode == "pkce"
+    assert approved.microsoft_configured is True
+
+    with pytest.raises(ConfigError, match="MS_REDIRECT_URI"):
+        validate(Config(
+            ms_client_id="11111111-2222-3333-4444-555555555555",
+            ms_redirect_uri="not-a-url",
+            **base,
+        ))
+    with pytest.raises(ConfigError, match="MS_FLOW_TTL_S"):
+        validate(Config(ms_flow_ttl_s=5, **base))
+    with pytest.raises(ConfigError, match="MS_TENANT"):
+        validate(Config(ms_tenant="../evil", **base))
+    with pytest.raises(ConfigError, match="https"):
+        validate(Config(
+            env="production",
+            public_url="https://bots.example.com",
+            cookie_secure=True,
+            admin_setup_token="tok",
+            ms_client_id="11111111-2222-3333-4444-555555555555",
+            ms_redirect_uri="http://bots.example.com/api/auth/microsoft/callback",
+            encryption_key=key,
+            botserver_token="s",
+        ))

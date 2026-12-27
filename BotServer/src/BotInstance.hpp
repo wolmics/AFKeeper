@@ -22,7 +22,6 @@ namespace botserver
     enum class AuthKind
     {
         Offline,
-        MicrosoftProfile,
         MinecraftToken
     };
 
@@ -33,7 +32,7 @@ namespace botserver
         std::string host;
         unsigned short port = 25565;
         AuthKind auth_kind = AuthKind::Offline;
-        std::string auth_value;    // username, cached profile key or token
+        std::string auth_value;    // username (offline) or Minecraft access token
         int reconnect_delay_s = 15;
         float low_health_disconnect = 0.0f; // 0 = off, otherwise health threshold
     };

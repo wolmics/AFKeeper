@@ -210,121 +210,6 @@ class BotService:
             {"type": message_type, "bot_id": bot_id, "data": data, "user_id": owner}
         )
 
-    async def on_auth(self, message: dict) -> None:
-        """Handle `event.auth` from BotServer's Botcraft device flow."""
-        login_id = message.get("login_id")
-        if not isinstance(login_id, str):
-            return
-        data = message.get("data") or {}
-        status = str(data.get("status", ""))
-
-        with self.db.connect() as connection:
-            flow = connection.execute(
-                "SELECT * FROM auth_flows WHERE login_id = ?", (login_id,)
-            ).fetchone()
-        if flow is None or flow["status"] in {"success", "error", "cancelled"}:
-            return
-        owner = flow["user_id"]
-
-        if status == "code":
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE auth_flows SET status = 'pending', verification_uri = ?, "
-                    "user_code = ?, message = ?, error = NULL WHERE login_id = ?",
-                    (
-                        str(data.get("verification_uri") or ""),
-                        str(data.get("user_code") or ""),
-                        str(data.get("message") or ""),
-                        login_id,
-                    ),
-                )
-            self._publish(
-                {
-                    "type": "event.auth",
-                    "login_id": login_id,
-                    "user_id": owner,
-                    "data": {"status": "pending", "user_code": data.get("user_code")},
-                }
-            )
-            return
-
-        if status == "cancelled":
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE auth_flows SET status = 'cancelled' WHERE login_id = ?",
-                    (login_id,),
-                )
-            self._publish(
-                {"type": "event.auth", "login_id": login_id, "user_id": owner,
-                 "data": {"status": "cancelled"}}
-            )
-            return
-
-        if status != "success":
-            reason = str(data.get("error") or "Botcraft sign-in failed")
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE auth_flows SET status = 'error', error = ? WHERE login_id = ?",
-                    (reason, login_id),
-                )
-            self._publish(
-                {"type": "event.auth", "login_id": login_id, "user_id": owner,
-                 "data": {"status": "error", "error": reason}}
-            )
-            return
-
-        mc_name = str(data.get("mc_name") or "")
-        mc_uuid = str(data.get("mc_uuid") or "")
-        try:
-            user = users.get_user(self.db, owner)
-            if user.status != "active":
-                raise Forbidden("this account is disabled; contact an admin")
-            plan = plans.plan_for(user)
-            with self.db.connect() as connection:
-                existing = connection.execute(
-                    "SELECT user_id FROM accounts WHERE mc_uuid = ?", (mc_uuid,)
-                ).fetchone()
-                count = int(
-                    connection.execute(
-                        "SELECT COUNT(*) AS count FROM accounts WHERE user_id = ?",
-                        (owner,),
-                    ).fetchone()["count"]
-                )
-            if existing is None and count >= plan.max_accounts:
-                raise Conflict(
-                    f"your plan allows at most {plan.max_accounts} linked accounts"
-                )
-
-            account = accounts.upsert_botcraft_account(
-                self.db,
-                self.box,
-                user_id=owner,
-                profile=str(data.get("profile") or flow["profile"]),
-                mc_name=mc_name,
-                mc_uuid=mc_uuid,
-            )
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE auth_flows SET status = 'success', account_id = ? "
-                    "WHERE login_id = ?",
-                    (account.id, login_id),
-                )
-            self.accounts_changed(owner)
-            log.info("linked %s (%s) to %s through Botcraft", account.mc_name, account.mc_uuid, owner)
-        except (Conflict, ServiceError) as error:
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE auth_flows SET status = 'error', error = ? WHERE login_id = ?",
-                    (str(error), login_id),
-                )
-            self._publish(
-                {"type": "event.auth", "login_id": login_id, "user_id": owner,
-                 "data": {"status": "error", "error": str(error)}}
-            )
-        except Exception:
-            log.exception("could not store Botcraft account for %s", login_id)
-            self._fail_flow(login_id, "could not store the Minecraft account")
-
     async def on_sync(self, snapshot: dict[str, dict]) -> None:
         """Reconcile the database after a (re)connect to BotServer."""
         with self.db.connect() as connection:
@@ -398,115 +283,9 @@ class BotService:
             raise NotFound("bot not found")
         return row
 
-    # -- Botcraft account linking -----------------------------------------
-
-    def botcraft_auth_available(self) -> bool:
-        if not self.config.botcraft_auth or self.bots is None:
-            return False
-        return "botcraft-auth" in getattr(self.bots, "features", set())
-
-    def _flow_dict(self, row: sqlite3.Row) -> dict[str, Any]:
-        status = row["status"]
-        if status in {"starting", "pending"} and int(row["expires_at"]) <= now():
-            status = "expired"
-        return {
-            "login_id": row["login_id"],
-            "status": status,
-            "profile": row["profile"],
-            "verification_uri": row["verification_uri"] or "",
-            "user_code": row["user_code"] or "",
-            "message": row["message"] or "",
-            "expires_at": int(row["expires_at"]),
-            "account_id": row["account_id"],
-            "error": row["error"],
-        }
-
-    def _flow_row(self, user_id: str, login_id: str) -> sqlite3.Row:
-        with self.db.connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM auth_flows WHERE login_id = ? AND user_id = ?",
-                (login_id, user_id),
-            ).fetchone()
-        if row is None:
-            raise NotFound("sign-in not found")
-        return row
-
-    async def start_botcraft_login(self, user: users.User) -> dict[str, Any]:
-        if not self.config.botcraft_auth:
-            raise Forbidden("Botcraft sign-in is disabled on this server")
-        if self.bots is None or not self.bots.connected:
-            raise UpstreamError("the bot server is not connected")
-        if not self.botcraft_auth_available():
-            raise UpstreamError(
-                "the bot server was started without --botcraft-auth; restart it with that flag"
-            )
-
-        if user.status != "active":
-            raise Forbidden("this account is disabled; contact an admin")
-        plan = plans.plan_for(user)
-        if accounts.count_accounts(self.db, user.id) >= plan.max_accounts:
-            raise Conflict(f"your plan allows at most {plan.max_accounts} linked accounts")
-
-        login_id = "login_" + secrets.token_hex(12)
-        profile = "bs-" + secrets.token_hex(10)
-        timestamp = now()
-        with self.db.connect() as connection:
-            connection.execute(
-                "DELETE FROM auth_flows WHERE expires_at < ?", (timestamp - 86400,)
-            )
-            connection.execute(
-                "INSERT INTO auth_flows(login_id, user_id, profile, status, expires_at, "
-                "created_at) VALUES (?, ?, ?, 'starting', ?, ?)",
-                (login_id, user.id, profile, timestamp + self.config.botcraft_login_ttl_s, timestamp),
-            )
-
-        try:
-            reply = await self.bots.request(
-                "auth.start", None, {"profile": profile}, login_id=login_id, timeout=20
-            )
-        except BotServerError as error:
-            self._fail_flow(login_id, str(error))
-            raise UpstreamError(str(error)) from error
-
-        if not reply.get("ok"):
-            message = str(reply.get("error") or "bot server rejected the sign-in")
-            self._fail_flow(login_id, message)
-            raise UpstreamError(message)
-
-        return self._flow_dict(self._flow_row(user.id, login_id))
-
-    async def get_botcraft_login(self, user_id: str, login_id: str) -> dict[str, Any]:
-        return self._flow_dict(self._flow_row(user_id, login_id))
-
-    async def cancel_botcraft_login(self, user_id: str, login_id: str) -> None:
-        row = self._flow_row(user_id, login_id)
-        if row["status"] not in {"starting", "pending"}:
-            return
-        with self.db.connect() as connection:
-            connection.execute(
-                "UPDATE auth_flows SET status = 'cancelled' WHERE login_id = ?",
-                (login_id,),
-            )
-        if self.bots is not None and self.bots.connected:
-            try:
-                await self.bots.request("auth.cancel", None, login_id=login_id, timeout=5)
-            except BotServerError:
-                pass
-
-    def _fail_flow(self, login_id: str, error: str) -> None:
-        with self.db.connect() as connection:
-            connection.execute(
-                "UPDATE auth_flows SET status = 'error', error = ? WHERE login_id = ?",
-                (error, login_id),
-            )
-
     # -- writes ------------------------------------------------------------
 
     async def _auth_payload(self, account: accounts.Account, *, force: bool = False) -> dict[str, str]:
-        if account.token_source == accounts.BOTCRAFT_TOKEN_SOURCE:
-            if not account.auth_profile:
-                raise ReauthRequired(f"{account.mc_name} has to be linked again")
-            return {"profile": account.auth_profile}
         token = await accounts.ensure_mc_token(
             self.db,
             self.box,
@@ -755,7 +534,7 @@ class BotService:
             ).fetchall()
             pending_logins = int(
                 connection.execute(
-                    "SELECT COUNT(*) AS count FROM auth_flows WHERE status IN ('starting','pending')"
+                    "SELECT COUNT(*) AS count FROM ms_flows WHERE status = 'pending'"
                 ).fetchone()["count"]
             )
 
@@ -907,9 +686,6 @@ class BotService:
         accounts_with_bots = {row["account_id"] for row in rows}
         for account_id in accounts_with_bots:
             account = accounts.get_account(self.db, account_id)
-            if account.token_source == accounts.BOTCRAFT_TOKEN_SOURCE:
-                # Botcraft refreshes its own cache when a bot reconnects.
-                continue
             if account.reauth_required:
                 continue
             if account.mc_token_expires_at - now() > self.config.token_refresh_margin_s:

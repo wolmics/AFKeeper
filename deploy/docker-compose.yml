@@ -24,11 +24,8 @@ services:
       - "8765"
       - --token
       - ${BOTSERVER_TOKEN:?set BOTSERVER_TOKEN in deploy/.env}
-      - --botcraft-auth
     restart: unless-stopped
     volumes:
-      # Botcraft's login cache and the Minecraft assets live here.
-      - botserver-data:/app
       # Generated TLS certificate (server.crt, server.key, ca.crt). To bring
       # your own, mount a folder with those three files here instead.
       - botserver-certs:/certs
@@ -61,6 +58,5 @@ services:
       - "${BACKEND_BIND:-127.0.0.1}:8000:8000"
 
 volumes:
-  botserver-data:
   botserver-certs:
   backend-data:

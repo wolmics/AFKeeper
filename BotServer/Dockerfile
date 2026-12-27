@@ -32,9 +32,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libssl3 zlib1g openssl \
  && rm -rf /var/lib/apt/lists/*
 
-# Botcraft resolves Assets/ and botcraft_cached_credentials.json against the
-# working directory, so keep the binaries, assets and login cache under /app
-# and mount a volume there.
+# Botcraft resolves Assets/ against the working directory. BotServer does not
+# read or write Botcraft's credential cache; WebBackend sends short-lived
+# Minecraft access tokens for each bot.
 WORKDIR /app
 COPY --from=build /build/bin/ /app/bin/
 COPY --from=build /src/Botcraft/bin/Assets/ /app/Assets/
@@ -46,7 +46,6 @@ RUN chmod +x /usr/local/bin/gen-botserver-certs.sh /app/docker-entrypoint.sh
 ENV LD_LIBRARY_PATH=/app/bin
 
 EXPOSE 8765
-VOLUME ["/app"]
 
 # Always starts with --tls-cert/--tls-key, so the manager speaks wss://.
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

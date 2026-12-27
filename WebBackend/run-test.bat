@@ -5,9 +5,10 @@ rem Start the local test stack configured in test.env.
 rem
 rem   run-test.bat          demo mode: simulated Minecraft accounts/bots.
 rem                         No Minecraft account or BotServer needed.
-rem   run-test.bat live     real stack: starts the local BotServer with
-rem                         --botcraft-auth, then the backend with DEMO_MODE=false.
-rem                         Needs a built BotServer; no Azure app is required.
+rem   run-test.bat live     real stack: starts the local BotServer, then the
+rem                         backend with DEMO_MODE=false. Needs a built
+rem                         BotServer. test.env uses the private legacy
+rem                         Microsoft device-code fallback for account linking.
 rem
 rem Edit test.env to change settings (PORT, PUBLIC_URL, BOTSERVER_URL, ...).
 rem Run this from WebBackend/ (or double-click it); it changes to its own folder.
@@ -70,19 +71,19 @@ if not defined BOTSERVER_TOKEN set "BOTSERVER_TOKEN=test-botserver-token"
 for /f "tokens=3 delims=:" %%P in ("%BOTSERVER_URL%") do set "BOTSERVER_PORT=%%P"
 
 echo Starting BotServer on %BOTSERVER_URL%
-rem Started in its own window and tracked by PID. Botcraft resolves Assets/ and
-rem botcraft_cached_credentials.json relative to the working directory, so it
-rem must run from Botcraft/bin.
-for /f "usebackq tokens=*" %%I in (`powershell -NoProfile -Command "(Start-Process -FilePath '%BOTSERVER_BIN%' -ArgumentList '--bind','127.0.0.1','--port','%BOTSERVER_PORT%','--token','%BOTSERVER_TOKEN%','--botcraft-auth' -WorkingDirectory '%ROOT%\Botcraft\bin' -PassThru).Id"`) do set "BOTSERVER_PID=%%I"
+rem Started in its own window and tracked by PID. Botcraft resolves Assets/
+rem relative to the working directory, so it must run from Botcraft/bin.
+for /f "usebackq tokens=*" %%I in (`powershell -NoProfile -Command "(Start-Process -FilePath '%BOTSERVER_BIN%' -ArgumentList '--bind','127.0.0.1','--port','%BOTSERVER_PORT%','--token','%BOTSERVER_TOKEN%' -WorkingDirectory '%ROOT%\Botcraft\bin' -PassThru).Id"`) do set "BOTSERVER_PID=%%I"
 
 rem Wait up to 60 s for the manager port to accept connections.
 python -c "import socket,sys,time;p=int(sys.argv[1]);exec('for _ in range(120):\n try:\n  socket.create_connection((\'127.0.0.1\',p),0.5).close();sys.exit(0)\n except OSError: time.sleep(0.5)\nsys.exit(1)')" %BOTSERVER_PORT%
 if errorlevel 1 goto :noport
 
-echo Live mode: real Minecraft sign-in through the local BotServer.
+echo Live mode: real Minecraft bots; Microsoft account linking is handled by the backend.
 echo   page:      %PUBLIC_URL%/
 echo   api docs:  %PUBLIC_URL%/api/docs
-echo   bot server: %BOTSERVER_URL% (token from %ENV_FILE%, Botcraft auth on)
+echo   bot server: %BOTSERVER_URL% (token from %ENV_FILE%)
+echo   microsoft: legacy device code in %ENV_FILE% ^(or set MS_CLIENT_ID for browser PKCE^)
 if defined FILE_ADMIN_EMAILS echo   first admin: use the setup form as %FILE_ADMIN_EMAILS% with the ADMIN_SETUP_TOKEN from %ENV_FILE%
 set "DEMO_MODE=false"
 python -m backend --env-file "%ENV_FILE%"

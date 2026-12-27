@@ -20,10 +20,13 @@ python -m pip install -r requirements-dev.txt
 ```
 
 `requirements-dev.txt` installs the pinned runtime lock plus pytest. Demo mode
-needs no BotServer, Minecraft account or Azure app. Live mode needs
-`BotServer` built (`..\BotServer\build\bin\Release\BotServer.exe`). No Azure
-registration is needed for Minecraft links: Botcraft performs the device-code
-flow inside BotServer.
+needs no BotServer, Minecraft account or Microsoft app. Live mode needs
+`BotServer` built (`..\BotServer\build\bin\Release\BotServer.exe`).
+Microsoft sign-in and account linking run in WebBackend. `test.env` uses the
+private legacy fallback (Botcraft's public app ID + device code) behind
+`MS_ALLOW_BOTCRAFT_CLIENT_ID=true`. For an approved app, set `MS_CLIENT_ID`
+(and `MS_REDIRECT_URI` if needed) and remove the legacy flag; browser PKCE is
+used. Pytest runs offline with a fake Microsoft client.
 
 ## 1. Automated tests (offline, ~20 s)
 
@@ -62,11 +65,11 @@ you want a clean first run. Checklist:
    the Copy link button). Open it in a private window: the page shows the
    **One-time link** card, asks for a password, and signs the user in. The user
    sees `Starter`, `0/3` accounts, `0/3` bots and `0/0` Smart.
-4. As the Starter user, link a Minecraft account (Accounts → Link a Minecraft
-   account; the simulated Botcraft flow shows a code and links after ~3 s).
-   Start a Connection client with “disconnect at health” 6 and confirm the card
-   shows `≤ 6 hp`. The client type list offers only Connection and the note says
-   the plan does not include Smart bots.
+4. As the Starter user, create a simulated account in **Accounts → Simulated
+   account name → Create simulated account** (no Microsoft sign-in is involved
+   in demo mode). Start a Connection client with “disconnect at health” 6 and
+   confirm the card shows `≤ 6 hp`. The client type list offers only Connection
+   and the note says the plan does not include Smart bots.
 5. In the private window, try to start a Smart bot from a plan that has none:
    it is not offered. As the admin, edit the user in **Admin → Users**: change
    the preset to Standard and press **Save**. The limits become 10 / 6 / 2.
@@ -135,7 +138,7 @@ allowed. To exercise the TLS path by hand, in Git Bash from the repo root:
 sh deploy/gen-botserver-certs.sh certs
 cd Botcraft/bin
 ../../BotServer/build/bin/Release/BotServer.exe --bind 127.0.0.1 --port 8765 \
-  --token test-botserver-token --botcraft-auth \
+  --token test-botserver-token \
   --tls-cert ../../certs/server.crt --tls-key ../../certs/server.key
 ```
 
@@ -156,15 +159,16 @@ fill in the secrets (including `ADMIN_SETUP_TOKEN`), `docker compose up -d
 --build`, then `docker compose logs backend` should show `connected to bot
 server wss://botserver:8765`.
 
-## 3. BotServer on its own (real Minecraft account, no Azure)
+## 3. BotServer on its own (offline bot or a Minecraft token)
 
-This exercises the C++ server and Botcraft's real sign-in without the website.
-Start it with the same token `test.env` uses, from a directory with the assets:
+BotServer has no Microsoft sign-in and keeps no Botcraft cache. It accepts
+either `{"offline":"Name"}` or `{"token":"..."}` from its manager. Start it
+with the same token `test.env` uses, from a directory with the assets:
 
 ```bat
 cd Botcraft\bin
 ..\..\BotServer\build\bin\Release\BotServer.exe ^
-  --bind 127.0.0.1 --port 8765 --token test-botserver-token --botcraft-auth
+  --bind 127.0.0.1 --port 8765 --token test-botserver-token
 ```
 
 Then, in another terminal:
@@ -175,22 +179,27 @@ python bot_client.py --token test-botserver-token --once
 python afk_login.py --manager-token test-botserver-token --seconds 120
 ```
 
-`afk_login.py` prints a Microsoft device-code URL and signs in for real, then
-starts a CONNECTION bot (defaults: mc.example.com:25567). The first Smart bot
+`afk_login.py` is an optional standalone helper: it signs in with the legacy
+Botcraft public app device-code flow from Python, then starts a CONNECTION bot
+with `{"token":"..."}` (defaults: mc.example.com:25567). The first Smart bot
 takes ~20 s to load assets; watch `event.status` reach `connected` with health
-20.
+20. The website does not use this script.
 
-To check the manager-driven sign-in path directly, send
+To check that sign-in messages are gone, send
 `{"id":"a1","type":"auth.start","login_id":"login_1","data":{"profile":"bs-test"}}`
-over the WebSocket. BotServer replies `ok` and then sends `event.auth` with a
-real `user_code`; `auth.cancel` stops the wait. The website uses this same path.
+over the WebSocket: protocol 4 rejects unknown types. A `profile` auth field is
+also rejected; use `offline` or `token`.
 
 ## 4. Live stack (real Minecraft account, no Azure)
 
-`run-test.bat live` starts BotServer with `--botcraft-auth`, waits for its port
-and then starts the backend with `DEMO_MODE=false`. Website Microsoft sign-in
-is **off** by default (`MICROSOFT_SIGNIN=false` in `test.env`); set it to
-`true` if you want the extra button.
+`run-test.bat live` starts BotServer (no sign-in flags), waits for its port and
+then starts the backend with `DEMO_MODE=false`. `test.env` sets
+`MS_ALLOW_BOTCRAFT_CLIENT_ID=true`, so the backend handles account linking
+with the private legacy device-code flow. The optional website login button is
+**off** by default (`MICROSOFT_SIGNIN=false`); set it to `true` if you want it.
+For browser PKCE instead, remove `MS_ALLOW_BOTCRAFT_CLIENT_ID`, set
+`MS_CLIENT_ID` (approved app) and `MS_REDIRECT_URI` to
+`http://127.0.0.1:8000/api/auth/microsoft/callback`.
 
 1. Open `http://127.0.0.1:8000/`. On a fresh database, use the first-time setup
    form with `admin@example.com` and `test-setup-token` (`ADMIN_SETUP_TOKEN`
@@ -198,10 +207,12 @@ is **off** by default (`MICROSOFT_SIGNIN=false` in `test.env`); set it to
 2. **Admin → Create user**: create a user, copy the invite link and open it in
    a private window. Set a password. The new user starts with the Starter
    preset (Connection only).
-3. **Accounts → Link a Minecraft account**. Open
-   `https://www.microsoft.com/link` and enter the code shown. The account must
-   own Minecraft.
-4. Wait for the account to appear as `Botcraft` / `Linked`.
+3. **Accounts → Link a Minecraft account**. With the legacy fallback in
+   `test.env`, open `https://www.microsoft.com/link` and enter the code shown.
+   With an approved app, Microsoft sign-in opens in the browser and returns to
+   the site. The account must own Minecraft.
+4. Wait for the account to appear as `Microsoft (legacy)` or
+   `Microsoft sign-in` / `Linked`.
 5. **Clients**: start a Connection client on `mc.example.com` port `25567`
    with low-health disconnect enabled.
 6. As admin, raise the user to Standard or Full (or set custom limits) in
@@ -228,9 +239,10 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
 - **Invite or reset link invalid:** links work once and expire after
   `INVITE_TTL_HOURS` (24 by default). Create a new invite or reset link in the
   Admin tab. A new link invalidates the previous one.
-- **Account link button disabled:** BotServer is down, was started without
-  `--botcraft-auth`, or the user reached `max_accounts`. `run-test.bat live`
-  passes the flag; a manual start needs it too.
+- **Account link button disabled:** the user reached `max_accounts`, or
+  Microsoft auth is not configured. Set `MS_CLIENT_ID` (approved app; browser
+  PKCE) or `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` (private legacy device-code
+  fallback). `test.env` sets the legacy flag.
 - **Smart bot option missing or disabled:** the plan has `max_smart_bots = 0`
   or all Smart slots are in use. Raise the preset or custom limit in the Admin
   tab, or stop a Smart bot.
@@ -245,5 +257,11 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
   `run-test.bat live` handles that, a manual start must `cd` there first.
 - **`404` on `/api/auth/demo`:** `DEMO_MODE` is not `true`; use email/password
   or an invite link.
-- **Microsoft device code is slow:** the Botcraft worker polls Microsoft every
-  ~6 s. Leave the dialog open; it updates automatically.
+- **Microsoft sign-in does not finish:** with browser PKCE, confirm
+  `MS_REDIRECT_URI` matches the app registration and open the site from the
+  same browser that started the sign-in. With the legacy device code, the
+  backend polls Microsoft every ~6 s; leave the dialog open. Pending flows
+  expire after `MS_FLOW_TTL_S` (600 s).
+- **An old Minecraft account says Needs re-link:** accounts linked through the
+  old BotServer/Botcraft cache can no longer be refreshed. Remove the account
+  and link it again through Microsoft sign-in.

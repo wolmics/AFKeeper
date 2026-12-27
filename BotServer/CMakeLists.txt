@@ -53,7 +53,6 @@ add_executable(BotServer
     src/WebSocketServer.cpp
     src/BotInstance.cpp
     src/BotRegistry.cpp
-    src/BotAuth.cpp
 )
 
 target_include_directories(BotServer PRIVATE

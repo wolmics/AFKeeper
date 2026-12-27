@@ -43,7 +43,6 @@ namespace
         std::string tls_key;
         std::string tls_client_ca;
         int reconnect_delay_s = 15;
-        bool botcraft_auth = false;
         bool help = false;
     };
 
@@ -59,7 +58,6 @@ namespace
             << "\t--tls-key <pem>\t\tPrivate key for --tls-cert\n"
             << "\t--tls-client-ca <pem>\tRequire client certificates from this CA (mutual TLS)\n"
             << "\t--reconnect-delay <s>\tDefault reconnect delay for bots (default 15)\n"
-            << "\t--botcraft-auth\t\tAllow managers to start Microsoft sign-ins via Botcraft\n"
             << "\t-h, --help\t\tShow this help\n";
     }
 
@@ -110,10 +108,6 @@ namespace
             {
                 options.reconnect_delay_s = std::atoi(value(arg).c_str());
             }
-            else if (arg == "--botcraft-auth")
-            {
-                options.botcraft_auth = true;
-            }
             else
             {
                 std::cerr << "Unknown argument: " << arg << "\n";
@@ -150,7 +144,7 @@ int main(int argc, char* argv[])
     {
         asio::io_context io;
         botserver::EventBus events;
-        botserver::BotRegistry registry(events, options.reconnect_delay_s, options.botcraft_auth);
+        botserver::BotRegistry registry(events, options.reconnect_delay_s);
         botserver::WebSocketServer server(io, options.bind_address, options.port, options.token);
 
         server.SetHandlers(
@@ -183,8 +177,8 @@ int main(int argc, char* argv[])
         std::thread io_thread([&io]() { io.run(); });
 
         std::cout << "BotServer listening on " << (server.TlsEnabled() ? "wss://" : "ws://")
-            << options.bind_address << ":" << options.port << " (protocol 3, MC " << botserver::McVersion()
-            << (options.botcraft_auth ? ", Botcraft sign-in enabled" : "") << ")\n";
+            << options.bind_address << ":" << options.port << " (protocol 4, MC " << botserver::McVersion()
+            << ")\n";
         if (options.token.empty())
         {
             std::cout << "No token set: only start this on a trusted interface.\n";

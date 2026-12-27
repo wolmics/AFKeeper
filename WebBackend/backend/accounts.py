@@ -27,12 +27,14 @@ log = logging.getLogger(__name__)
 
 _refresh_locks: dict[str, asyncio.Lock] = {}
 
-# Accounts imported from Botcraft's cache were issued by its public client.
-IMPORT_TOKEN_SOURCE = "v1"
+# Accounts from the legacy Botcraft public client are refreshed on login.live.com.
+LEGACY_TOKEN_SOURCE = "v1"
+# Accounts from an approved Microsoft app (Authorization Code + PKCE).
+PKCE_TOKEN_SOURCE = "pkce"
 # Demo-mode accounts have no Microsoft identity at all.
 DEMO_TOKEN_SOURCE = "demo"
-# Accounts linked through BotServer's Botcraft device flow. Botcraft owns the
-# refresh token and cache; this service only stores the cache key.
+# Accounts linked through the old BotServer Botcraft cache. Migration marks
+# them as needing a re-link; the value is kept so the UI and API can explain it.
 BOTCRAFT_TOKEN_SOURCE = "botcraft"
 
 
@@ -118,8 +120,14 @@ def _store_tokens(
     mc_expires_in: int | None,
     profile_uuid: str | None = None,
     profile_name: str | None = None,
+    token_source: str | None = None,
 ) -> None:
     timestamp = now()
+    if token_source:
+        connection.execute(
+            "UPDATE accounts SET token_source = ?, updated_at = ? WHERE id = ?",
+            (token_source, timestamp, account_id),
+        )
     if refresh_token:
         connection.execute(
             "UPDATE accounts SET refresh_token = ?, updated_at = ? WHERE id = ?",
@@ -212,6 +220,7 @@ async def complete_login(
                 mc_expires_in=profile.expires_in,
                 profile_uuid=profile.uuid,
                 profile_name=profile.name,
+                token_source=msa.source,
             )
             connection.execute(
                 "UPDATE users SET last_login_at = ? WHERE id = ?",
@@ -287,6 +296,7 @@ async def complete_link(
                 mc_expires_in=profile.expires_in,
                 profile_uuid=profile.uuid,
                 profile_name=profile.name,
+                token_source=msa.source,
             )
             return existing["id"]
 
@@ -345,8 +355,9 @@ async def ensure_mc_token(
         return "demo-mode-token"
 
     if row["token_source"] == BOTCRAFT_TOKEN_SOURCE:
-        raise ServiceError(
-            "this account is managed by Botcraft on the bot server; it has no local token"
+        raise ReauthRequired(
+            f"{account.mc_name} has to sign in again: link the account again through "
+            "Microsoft sign-in"
         )
 
     if not force and row["mc_token"] and int(row["mc_token_expires_at"] or 0) > now() + margin_s:
@@ -367,7 +378,8 @@ async def ensure_mc_token(
 
         try:
             refresh_token = box.unseal(row["refresh_token"], account_id)
-            msa = await ms.refresh(refresh_token)
+            source = "pkce" if row["token_source"] == PKCE_TOKEN_SOURCE else "v1"
+            msa = await ms.refresh(refresh_token, source=source)
             profile = await ms.minecraft_profile(msa.access_token)
         except InvalidGrant as error:
             with db.connect() as connection:
@@ -398,69 +410,6 @@ async def ensure_mc_token(
             )
         log.info("refreshed Minecraft token for %s", account.mc_name)
         return profile.mc_token
-
-
-def upsert_botcraft_account(
-    db: Database,
-    box: SecretBox,
-    *,
-    user_id: str,
-    profile: str,
-    mc_name: str,
-    mc_uuid: str,
-) -> Account:
-    """Store the profile returned by BotServer's Botcraft sign-in.
-
-    Botcraft keeps the refresh token in its cache file, keyed by `profile`.
-    The account row only needs the cache key and display metadata.
-    """
-    if not mc_name or not mc_uuid:
-        raise ServiceError("BotServer did not return a Minecraft profile")
-
-    timestamp = now()
-    with db.connect() as connection:
-        existing = connection.execute(
-            "SELECT * FROM accounts WHERE mc_uuid = ?", (mc_uuid,)
-        ).fetchone()
-        if existing is not None:
-            if existing["user_id"] != user_id:
-                raise Conflict("this Minecraft account is already linked to another user")
-            connection.execute(
-                "UPDATE accounts SET mc_name = ?, token_source = ?, auth_profile = ?, "
-                "reauth_required = 0, reauth_reason = NULL, updated_at = ?, "
-                "last_used_at = ? WHERE id = ?",
-                (
-                    mc_name,
-                    BOTCRAFT_TOKEN_SOURCE,
-                    profile,
-                    timestamp,
-                    timestamp,
-                    existing["id"],
-                ),
-            )
-            account_id = existing["id"]
-        else:
-            account_id = "acc_" + secrets.token_hex(12)
-            connection.execute(
-                "INSERT INTO accounts(id, user_id, mc_uuid, mc_name, refresh_token, "
-                "token_source, auth_profile, mc_token, mc_token_expires_at, created_at, "
-                "updated_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    account_id,
-                    user_id,
-                    mc_uuid,
-                    mc_name,
-                    box.seal("", account_id),
-                    BOTCRAFT_TOKEN_SOURCE,
-                    profile,
-                    box.seal("", account_id),
-                    0,
-                    timestamp,
-                    timestamp,
-                    timestamp,
-                ),
-            )
-    return get_account(db, account_id, user_id)
 
 
 def delete_account(db: Database, user_id: str, account_id: str) -> None:

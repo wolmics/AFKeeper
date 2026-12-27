@@ -1,0 +1,508 @@
+# SPDX-FileCopyrightText: 2026 AFKeeper contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Microsoft sign-in security tests for the step 5 auth service."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.config import Config
+from backend.main import create_app
+from backend.microsoft import (
+    PUBLIC_CLIENT_ID,
+    AuthError,
+    InvalidGrant,
+    MicrosoftAuth,
+    pkce_challenge,
+)
+from backend.security import SecretBox, token_hash
+from conftest import (
+    ORIGIN,
+    callback,
+    callback_state,
+    complete_microsoft,
+    session_token,
+    start_microsoft,
+)
+
+
+def make_config(tmp_path, **overrides) -> Config:
+    base = dict(
+        env="test",
+        public_url="http://testserver",
+        frontend_url="http://frontend.test",
+        db_path=str(tmp_path / "auth.db"),
+        encryption_key=b"k" * 32,
+        botserver_url="ws://127.0.0.1:1",
+        botserver_token="bot-token",
+        cookie_secure=False,
+        allowed_origins=("http://frontend.test",),
+        auth_start_rate_limit=10_000,
+        password_change_rate_limit=10_000,
+        supervisor_interval_s=3600,
+        microsoft_signin=True,
+        ms_client_id="approved-client-id",
+        ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
+        registration_enabled=True,
+        default_preset="full",
+    )
+    base.update(overrides)
+    return Config(**base)
+
+
+@pytest.fixture
+def pkce_client(tmp_path, fake_microsoft, fake_botserver):
+    app = create_app(
+        make_config(tmp_path), microsoft=fake_microsoft, botserver=fake_botserver
+    )
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture
+def legacy_client(tmp_path, fake_microsoft, fake_botserver):
+    config = make_config(
+        tmp_path, ms_client_id="", ms_allow_botcraft_client_id=True
+    )
+    app = create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
+    with TestClient(app) as client:
+        yield client
+
+
+def rows(client: TestClient, sql: str, params: tuple = ()) -> list[dict]:
+    connection = sqlite3.connect(client.app.state.config.db_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in connection.execute(sql, params).fetchall()]
+    finally:
+        connection.close()
+
+
+def test_health_reports_approved_pkce_mode(pkce_client):
+    health = pkce_client.get("/api/health").json()
+    assert health["microsoft_signin"] is True
+    assert health["microsoft_auth"] is True
+    assert health["microsoft_auth_mode"] == "pkce"
+    assert health["microsoft_legacy"] is False
+    assert "botcraft_auth" not in health
+
+
+def test_pkce_start_hashes_state_encrypts_verifier_and_sets_binder_cookie(pkce_client):
+    start = pkce_client.post(
+        "/api/auth/microsoft/start", json={"mode": "login"}, headers=ORIGIN
+    )
+    assert start.status_code == 200, start.text
+    flow = start.json()
+    assert flow["auth_mode"] == "pkce"
+    query = parse_qs(urlparse(flow["authorization_url"]).query)
+    assert query["client_id"] == ["test-client-id"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["redirect_uri"] == ["http://testserver/api/auth/microsoft/callback"]
+    state = query["state"][0]
+    challenge = query["code_challenge"][0]
+
+    binder = pkce_client.cookies.get("ms_oauth")
+    assert binder and binder != state
+    set_cookie = start.headers.get("set-cookie", "").lower()
+    assert "ms_oauth=" in set_cookie
+    assert "httponly" in set_cookie
+    assert "path=/api/auth/microsoft" in set_cookie
+    assert "samesite=lax" in set_cookie
+
+    row = rows(
+        pkce_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["auth_mode"] == "pkce"
+    assert row["state_hash"] == token_hash(state)
+    assert row["state_hash"] != state
+    assert row["binder_hash"] == token_hash(binder)
+    assert row["binder_hash"] != binder
+    assert row["redirect_uri"] == "http://testserver/api/auth/microsoft/callback"
+
+    box = SecretBox(pkce_client.app.state.config.encryption_key)
+    verifier = box.unseal(row["flow_secret"], "ms_flow:" + flow["flow_id"])
+    assert 43 <= len(verifier) <= 128
+    assert verifier.encode("ascii") not in bytes(row["flow_secret"])
+    assert pkce_challenge(verifier) == challenge
+
+    done = complete_microsoft(pkce_client, flow, "code-alice")
+    assert done["status"] == "complete"
+    row = rows(
+        pkce_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["flow_secret"] is None
+    assert pkce_client.cookies.get("ms_oauth") is None
+
+
+def test_callback_without_the_binder_cookie_is_rejected(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    state = callback_state(flow)
+    binder = pkce_client.cookies.get("ms_oauth")
+    assert binder
+    pkce_client.cookies.clear()
+
+    response = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": state, "code": "code:code-alice"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "http://frontend.test/?ms_auth_error=invalid"
+    assert pkce_client.get("/api/me").status_code == 401
+    row = rows(
+        pkce_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["status"] == "pending"
+    assert "exchange" not in pkce_client.app.state.microsoft.calls
+
+    # The flow is still usable in the browser that started it.
+    pkce_client.cookies.set("ms_oauth", binder, path="/api/auth/microsoft")
+    done = complete_microsoft(pkce_client, flow, "code-alice")
+    assert done["status"] == "complete"
+
+
+def test_callback_rejects_an_unknown_state(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    binder = pkce_client.cookies.get("ms_oauth")
+    assert binder
+
+    response = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": "not-the-state", "code": "code:code-alice"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "http://frontend.test/?ms_auth_error=invalid"
+    assert pkce_client.get("/api/me").status_code == 401
+    row = rows(
+        pkce_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["status"] == "pending"
+
+
+def test_callback_failure_and_replay_never_set_a_session(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    state = callback_state(flow)
+    binder = pkce_client.cookies.get("ms_oauth")
+    assert binder
+
+    bad = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": state, "code": "code:code-mallory"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303
+    assert f"ms_flow={flow['flow_id']}" in bad.headers["location"]
+    assert pkce_client.get("/api/me").status_code == 401
+    polled = pkce_client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()
+    assert polled["status"] == "error"
+
+    # Replaying the original callback with the old binder still sets no session.
+    pkce_client.cookies.set("ms_oauth", binder, path="/api/auth/microsoft")
+    replay = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": state, "code": "code:code-alice"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 303
+    assert pkce_client.get("/api/me").status_code == 401
+    assert rows(pkce_client, "SELECT token_hash FROM sessions") == []
+
+
+def test_callback_replay_after_success_does_not_sign_in_again(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    state = callback_state(flow)
+    binder = pkce_client.cookies.get("ms_oauth")
+    assert binder
+
+    first = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": state, "code": "code:code-alice"},
+        follow_redirects=False,
+    )
+    assert first.status_code == 303
+    assert first.headers["location"].endswith(f"?ms_flow={flow['flow_id']}")
+    assert pkce_client.get("/api/me").status_code == 200
+
+    assert pkce_client.post("/api/auth/logout", headers=ORIGIN).status_code == 200
+    assert rows(pkce_client, "SELECT token_hash FROM sessions") == []
+    pkce_client.cookies.set("ms_oauth", binder, path="/api/auth/microsoft")
+    replay = pkce_client.get(
+        "/api/auth/microsoft/callback",
+        params={"state": state, "code": "code:code-alice"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 303
+    assert pkce_client.get("/api/me").status_code == 401
+    assert rows(pkce_client, "SELECT token_hash FROM sessions") == []
+
+
+def test_callback_access_denied_sets_error_without_session(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    response = callback(pkce_client, flow, error="access_denied", code="")
+    assert response.status_code == 303
+    assert f"ms_flow={flow['flow_id']}" in response.headers["location"]
+    polled = pkce_client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()
+    assert polled["status"] == "error"
+    assert "declined" in polled["error"]
+    assert pkce_client.get("/api/me").status_code == 401
+    assert "exchange" not in pkce_client.app.state.microsoft.calls
+
+
+def test_link_callback_keeps_existing_session_and_does_not_sign_in(pkce_client):
+    registered = pkce_client.post(
+        "/api/auth/register",
+        json={"email": "link@example.com", "password": "long-password-123"},
+        headers=ORIGIN,
+    )
+    assert registered.status_code == 200, registered.text
+    session_before = session_token(pkce_client)
+
+    flow = start_microsoft(pkce_client, "link", "code-bob")
+    response = callback(pkce_client, flow, "code-bob")
+    assert response.status_code == 303
+    assert f"ms_flow={flow['flow_id']}" in response.headers["location"]
+    assert "bs_session=" not in response.headers.get("set-cookie", "").lower()
+    assert session_token(pkce_client) == session_before
+
+    done = pkce_client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()
+    assert done["status"] == "complete"
+    assert done["mode"] == "link"
+    assert done["account_id"]
+    assert session_token(pkce_client) == session_before
+
+    me = pkce_client.get("/api/me").json()
+    assert [account["mc_name"] for account in me["accounts"]] == ["Bob"]
+    assert me["accounts"][0]["auth_source"] == "pkce"
+
+
+def test_link_flow_poll_requires_the_owner(pkce_client):
+    registered = pkce_client.post(
+        "/api/auth/register",
+        json={"email": "owner@example.com", "password": "long-password-123"},
+        headers=ORIGIN,
+    )
+    assert registered.status_code == 200, registered.text
+    flow = start_microsoft(pkce_client, "link", "code-bob")
+    pkce_client.cookies.clear()
+
+    assert pkce_client.get(f"/api/auth/microsoft/{flow['flow_id']}").status_code == 404
+    assert pkce_client.delete(f"/api/auth/microsoft/{flow['flow_id']}").status_code in {403, 404}
+
+
+def test_legacy_device_flow_encrypts_and_clears_the_device_code(legacy_client):
+    health = legacy_client.get("/api/health").json()
+    assert health["microsoft_signin"] is True
+    assert health["microsoft_auth"] is True
+    assert health["microsoft_auth_mode"] == "device"
+    assert health["microsoft_legacy"] is True
+
+    flow = start_microsoft(legacy_client, "login", "code-alice")
+    assert flow["auth_mode"] == "device"
+    assert flow["user_code"] == "TEST-CODE"
+    assert flow["verification_uri"] == "https://www.microsoft.com/link"
+    assert flow["authorization_url"] == ""
+    assert legacy_client.cookies.get("ms_oauth") is None
+
+    row = rows(
+        legacy_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["auth_mode"] == "device"
+    assert row["state_hash"] is None and row["binder_hash"] is None
+    assert b"dev:code-alice" not in bytes(row["flow_secret"])
+    box = SecretBox(legacy_client.app.state.config.encryption_key)
+    assert box.unseal(row["flow_secret"], "ms_flow:" + flow["flow_id"]) == "dev:code-alice"
+
+    done = legacy_client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "complete"
+    assert done.json()["auth_mode"] == "device"
+    row = rows(
+        legacy_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["flow_secret"] is None
+
+    me = legacy_client.get("/api/me").json()
+    assert [account["mc_name"] for account in me["accounts"]] == ["Alice"]
+    assert me["accounts"][0]["auth_source"] == "v1"
+
+    link_flow = start_microsoft(legacy_client, "link", "code-bob")
+    linked = legacy_client.get(f"/api/auth/microsoft/{link_flow['flow_id']}").json()
+    assert linked["status"] == "complete", linked
+    me = legacy_client.get("/api/me").json()
+    assert {account["mc_name"] for account in me["accounts"]} == {"Alice", "Bob"}
+    assert {account["auth_source"] for account in me["accounts"]} == {"v1"}
+
+
+def test_legacy_device_poll_is_throttled_and_stays_pending(legacy_client):
+    flow = start_microsoft(legacy_client, "login", "pending-alice")
+    first = legacy_client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()
+    second = legacy_client.get(f"/api/auth/microsoft/{flow['flow_id']}").json()
+    assert first["status"] == "pending"
+    assert second["status"] == "pending"
+    assert legacy_client.app.state.microsoft.calls.count("poll") == 1
+    assert legacy_client.get("/api/me").status_code == 401
+
+
+# -- MicrosoftAuth HTTP unit tests ----------------------------------------
+
+
+def make_auth(handler, **overrides) -> MicrosoftAuth:
+    params = dict(
+        client_id="approved-client",
+        client_secret="secret-value",
+        tenant="contoso",
+        redirect_uri="https://bots.example.com/api/auth/microsoft/callback",
+    )
+    params.update(overrides)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return MicrosoftAuth(http=http, **params)
+
+
+def test_build_authorization_url_uses_the_tenant_and_pkce_params():
+    auth = make_auth(lambda request: httpx.Response(500))
+    try:
+        url = auth.build_authorization_url(
+            state="state-123",
+            code_challenge="challenge-456",
+            redirect_uri=auth.redirect_uri,
+        )
+    finally:
+        asyncio.run(auth.aclose())
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    assert parsed.scheme == "https"
+    assert parsed.netloc == "login.microsoftonline.com"
+    assert parsed.path == "/contoso/oauth2/v2.0/authorize"
+    assert query["client_id"] == ["approved-client"]
+    assert query["response_type"] == ["code"]
+    assert query["redirect_uri"] == ["https://bots.example.com/api/auth/microsoft/callback"]
+    assert query["state"] == ["state-123"]
+    assert query["code_challenge"] == ["challenge-456"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert "XboxLive.signin" in query["scope"][0]
+    assert "offline_access" in query["scope"][0]
+
+
+def test_exchange_code_posts_the_verifier_and_client_secret():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
+        body = parse_qs(request.content.decode())
+        assert body["grant_type"] == ["authorization_code"]
+        assert body["code"] == ["the-code"]
+        assert body["code_verifier"] == ["v" * 50]
+        assert body["redirect_uri"] == [
+            "https://bots.example.com/api/auth/microsoft/callback"
+        ]
+        assert body["client_id"] == ["approved-client"]
+        assert body["client_secret"] == ["secret-value"]
+        return httpx.Response(
+            200, json={"access_token": "msa", "refresh_token": "rt", "expires_in": 3600}
+        )
+
+    auth = make_auth(handler)
+    try:
+        token = asyncio.run(auth.exchange_code("the-code", "v" * 50))
+    finally:
+        asyncio.run(auth.aclose())
+    assert token.access_token == "msa"
+    assert token.refresh_token == "rt"
+    assert token.source == "pkce"
+
+
+def test_exchange_code_error_does_not_echo_the_code_or_verifier():
+    auth = make_auth(
+        lambda request: httpx.Response(
+            400, json={"error": "invalid_grant", "error_description": "code expired"}
+        )
+    )
+    try:
+        with pytest.raises(AuthError) as caught:
+            asyncio.run(auth.exchange_code("secret-code-value", "verifier-secret-value"))
+    finally:
+        asyncio.run(auth.aclose())
+    message = str(caught.value)
+    assert "expired or was already used" in message
+    assert "secret-code-value" not in message
+    assert "verifier-secret-value" not in message
+
+
+def test_refresh_uses_the_client_that_issued_the_token():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = parse_qs(request.content.decode())
+        if "login.live.com" in str(request.url):
+            assert body["client_id"] == [PUBLIC_CLIENT_ID]
+            assert body["redirect_uri"] == [
+                "https://login.microsoftonline.com/common/oauth2/nativeclient"
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "legacy-msa",
+                    "refresh_token": "legacy-rt",
+                    "expires_in": 3600,
+                },
+            )
+        assert str(request.url) == "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
+        assert body["client_id"] == ["approved-client"]
+        assert body["client_secret"] == ["secret-value"]
+        assert body["grant_type"] == ["refresh_token"]
+        return httpx.Response(
+            200,
+            json={"access_token": "pkce-msa", "refresh_token": "pkce-rt", "expires_in": 3600},
+        )
+
+    auth = make_auth(handler)
+    try:
+        pkce = asyncio.run(auth.refresh("rt-pkce", source="pkce"))
+        legacy = asyncio.run(auth.refresh("rt-legacy", source="v1"))
+    finally:
+        asyncio.run(auth.aclose())
+    assert len(seen) == 2
+    assert pkce.access_token == "pkce-msa" and pkce.source == "pkce"
+    assert legacy.access_token == "legacy-msa" and legacy.source == "v1"
+
+
+def test_pkce_refresh_invalid_grant_needs_a_new_sign_in():
+    auth = make_auth(lambda request: httpx.Response(400, json={"error": "invalid_grant"}))
+    try:
+        with pytest.raises(InvalidGrant):
+            asyncio.run(auth.refresh("rt-revoked", source="pkce"))
+    finally:
+        asyncio.run(auth.aclose())
+
+
+def test_legacy_server_cannot_refresh_a_pkce_token():
+    auth = MicrosoftAuth(
+        legacy_device=True,
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(500))
+        ),
+    )
+    try:
+        with pytest.raises(InvalidGrant):
+            asyncio.run(auth.refresh("rt-pkce", source="pkce"))
+    finally:
+        asyncio.run(auth.aclose())

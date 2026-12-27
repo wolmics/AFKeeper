@@ -18,7 +18,7 @@ def test_sync_message_stores_version_capabilities_and_snapshot(client):
     botserver = BotServerClient(client.app.state.config)
     message = {
         "type": "sync",
-        "protocol_version": 3,
+        "protocol_version": 4,
         "mc_version": "26.2",
         "features": ["low-health-disconnect", "cancel"],
         "capabilities": {
@@ -50,10 +50,10 @@ def test_sync_message_stores_version_capabilities_and_snapshot(client):
 
 def test_validate_sync_rejects_other_protocol_versions(client):
     botserver = BotServerClient(client.app.state.config)
-    assert PROTOCOL_VERSION == 3
-    botserver._validate_sync({"type": "sync", "protocol_version": 3, "bots": []})
-    with pytest.raises(BotServerError, match="protocol 2"):
-        botserver._validate_sync({"type": "sync", "protocol_version": 2, "bots": []})
+    assert PROTOCOL_VERSION == 4
+    botserver._validate_sync({"type": "sync", "protocol_version": 4, "bots": []})
+    with pytest.raises(BotServerError, match="protocol 3"):
+        botserver._validate_sync({"type": "sync", "protocol_version": 3, "bots": []})
     with pytest.raises(BotServerError, match="protocol None"):
         botserver._validate_sync({"type": "sync", "bots": []})
     with pytest.raises(BotServerError, match="sync message"):

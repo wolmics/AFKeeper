@@ -545,38 +545,22 @@ def test_restore_respects_bot_limit_and_disabled_owner(plan_client):
     assert service.bots.snapshot == {}
 
 
-def test_botcraft_link_respects_account_limit(plan_client):
+def test_removed_botcraft_routes_and_demo_microsoft_link_are_gone(plan_client):
+    health = plan_client.get("/api/health").json()
+    assert "botcraft_auth" not in health
+    assert health["microsoft_auth"] is False
+    assert health["microsoft_auth_mode"] is None
+    assert health["microsoft_legacy"] is False
+
     register(plan_client, "linker@example.com", "Linker")
-    accounts = [demo_account(plan_client, f"Link{n}") for n in range(3)]
+    blocked = plan_client.post(
+        "/api/auth/microsoft/start", json={"mode": "link"}, headers=ORIGIN
+    )
+    assert blocked.status_code == 400
+    assert "demo mode" in blocked.json()["message"].lower()
 
-    blocked = plan_client.post("/api/accounts/botcraft/start", headers=ORIGIN)
-    assert blocked.status_code == 409
-    assert "at most 3 linked accounts" in blocked.json()["message"]
-
-    assert plan_client.delete(f"/api/accounts/{accounts[0]['id']}", headers=ORIGIN).status_code == 204
-    start = plan_client.post("/api/accounts/botcraft/start", headers=ORIGIN)
-    assert start.status_code == 201, start.text
-    flow = start.json()
-    assert flow["status"] in {"starting", "pending"}
-
-    deadline = time.time() + 8
-    current = flow
-    while time.time() < deadline:
-        response = plan_client.get(f"/api/accounts/botcraft/{flow['login_id']}")
-        assert response.status_code == 200, response.text
-        current = response.json()
-        if current["status"] in {"success", "error"}:
-            break
-        time.sleep(0.2)
-
-    assert current["status"] == "success", current
-    assert current["account"] is not None
-    assert current["account"]["auth_source"] == "botcraft"
-
-    me = plan_client.get("/api/me").json()
-    assert len(me["accounts"]) == 3
-    assert me["accounts"][-1]["auth_source"] == "botcraft"
-    assert me["accounts"][-1]["mc_token_expires_at"] == 0
+    assert plan_client.post("/api/accounts/botcraft/start", headers=ORIGIN).status_code in {404, 405}
+    assert plan_client.get("/api/accounts/botcraft/login_1").status_code in {404, 405}
 
 
 def test_disabling_user_stops_bots_and_revokes_access(plan_client):

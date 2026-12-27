@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +21,7 @@ from backend.microsoft import (  # noqa: E402
     InvalidGrant,
     MinecraftProfile,
     MsaToken,
+    pkce_challenge,
 )
 
 ORIGIN = {"Origin": "http://frontend.test"}
@@ -40,8 +41,37 @@ PROFILES = {
 class FakeMicrosoft:
     def __init__(self) -> None:
         self.calls: list[str] = []
-        # Which test identity the next device code signs in as.
+        self.refresh_sources: list[str] = []
+        # Which test identity the next flow signs in as.
         self.identity = "code-alice"
+        self.challenges: set[str] = set()
+
+    def build_authorization_url(
+        self, *, state: str, code_challenge: str, redirect_uri: str
+    ) -> str:
+        self.calls.append("authorize")
+        self.challenges.add(code_challenge)
+        return "https://login.microsoftonline.example/authorize?" + urlencode({
+            "client_id": "test-client-id",
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": redirect_uri,
+        })
+
+    async def exchange_code(self, code: str, code_verifier: str) -> MsaToken:
+        self.calls.append("exchange")
+        identity = code.removeprefix("code:")
+        if pkce_challenge(code_verifier) not in self.challenges:
+            raise AuthError("PKCE verification failed")
+        if identity not in PROFILES:
+            raise AuthError("unknown test authorization code")
+        return MsaToken(
+            access_token=identity,
+            refresh_token="rt:" + identity,
+            expires_in=3600,
+            source="pkce",
+        )
 
     async def request_device_code(self) -> DeviceCode:
         self.calls.append("device_code")
@@ -79,8 +109,9 @@ class FakeMicrosoft:
             name=name,
         )
 
-    async def refresh(self, refresh_token: str) -> MsaToken:
+    async def refresh(self, refresh_token: str, source: str = "v1") -> MsaToken:
         self.calls.append("refresh")
+        self.refresh_sources.append(source)
         if refresh_token == "rt:revoked":
             raise InvalidGrant("sign-in expired")
         code = refresh_token.removeprefix("rt:")
@@ -90,7 +121,7 @@ class FakeMicrosoft:
             access_token="refreshed-" + code.removeprefix("code-"),
             refresh_token="rt2:" + code,
             expires_in=3600,
-            source="v1",
+            source="pkce" if source == "pkce" else "v1",
         )
 
     async def aclose(self) -> None:
@@ -100,7 +131,7 @@ class FakeMicrosoft:
 class FakeBotServer:
     def __init__(self) -> None:
         self.connected = True
-        self.features = {"botcraft-auth", "low-health-disconnect"}
+        self.features = {"low-health-disconnect"}
         self.mc_version = "26.2"
         self.capabilities = {
             kind: plans.capabilities_for(kind) for kind in plans.KINDS
@@ -163,6 +194,8 @@ def app(tmp_path, fake_microsoft, fake_botserver):
         password_change_rate_limit=10_000,
         supervisor_interval_s=3600,
         microsoft_signin=True,
+        ms_client_id="test-client-id",
+        ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
         registration_enabled=True,
         default_preset="full",
         admin_emails=(ADMIN_EMAIL,),
@@ -178,7 +211,7 @@ def client(app):
 
 
 def start_microsoft(client: TestClient, mode: str = "login", identity: str | None = None) -> dict:
-    """Start a device-code flow; `identity` picks who signs in with the code."""
+    """Start a Microsoft flow; `identity` picks who signs in with the code."""
     if identity is not None:
         client.app.state.microsoft.identity = identity
     start = client.post("/api/auth/microsoft/start", json={"mode": mode})
@@ -186,13 +219,43 @@ def start_microsoft(client: TestClient, mode: str = "login", identity: str | Non
     return start.json()
 
 
-def login(client: TestClient, code: str) -> dict:
-    """Run start + poll like the browser would; returns the completed flow."""
-    flow = start_microsoft(client, "login", code)
+def callback_state(flow: dict) -> str:
+    query = parse_qs(urlparse(flow["authorization_url"]).query)
+    return query["state"][0]
+
+
+def callback(client: TestClient, flow: dict, identity: str | None = None, **params):
+    """Call the PKCE callback for a flow; returns the raw response."""
+    who = identity if identity is not None else client.app.state.microsoft.identity
+    query = {"state": callback_state(flow), "code": "code:" + who}
+    query.update(params)
+    return client.get(
+        "/api/auth/microsoft/callback", params=query, follow_redirects=False
+    )
+
+
+def complete_microsoft(
+    client: TestClient, flow: dict, identity: str | None = None
+) -> dict:
+    """Finish a started flow the way its browser would; returns the polled flow."""
+    if flow.get("auth_mode") == "device":
+        done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+        assert done.status_code == 200, done.text
+        return done.json()
+    response = callback(client, flow, identity)
+    assert response.status_code in {302, 303, 307}, response.text
+    assert f"ms_flow={flow['flow_id']}" in response.headers["location"], response.headers["location"]
     done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
     assert done.status_code == 200, done.text
-    assert done.json()["status"] == "complete", done.text
     return done.json()
+
+
+def login(client: TestClient, code: str) -> dict:
+    """Run start + callback/poll like the browser would; returns the completed flow."""
+    flow = start_microsoft(client, "login", code)
+    done = complete_microsoft(client, flow, code)
+    assert done["status"] == "complete", done
+    return done
 
 
 def setup_admin(

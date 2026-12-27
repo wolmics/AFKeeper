@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
 from typing import Awaitable, Callable
 
 from . import plans
@@ -31,20 +30,17 @@ class DemoBotServer:
         self,
         on_event: Callable[[dict], Awaitable[None]] | None = None,
         on_sync: Callable[[dict[str, dict]], Awaitable[None]] | None = None,
-        on_auth: Callable[[dict], Awaitable[None]] | None = None,
     ) -> None:
         self._on_event = on_event
         self._on_sync = on_sync
-        self._on_auth = on_auth
         self.connected = True
-        self.features = {"botcraft-auth", "low-health-disconnect"}
+        self.features = {"low-health-disconnect"}
         self.mc_version = DEMO_MC_VERSION
         self.capabilities = {
             kind: plans.capabilities_for(kind) for kind in plans.KINDS
         }
         self.snapshot: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
-        self._auth_tasks: dict[str, asyncio.Task] = {}
 
     async def start(self) -> None:
         self.connected = True
@@ -59,11 +55,6 @@ class DemoBotServer:
         if self._tasks:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._tasks.clear()
-        for task in self._auth_tasks.values():
-            task.cancel()
-        if self._auth_tasks:
-            await asyncio.gather(*self._auth_tasks.values(), return_exceptions=True)
-        self._auth_tasks.clear()
         self.snapshot.clear()
 
     async def request(
@@ -72,30 +63,8 @@ class DemoBotServer:
         bot_id: str | None,
         data: dict | None = None,
         timeout: float | None = None,
-        login_id: str | None = None,
     ) -> dict:
         data = data or {}
-
-        if message_type == "auth.start":
-            if not login_id:
-                return {"ok": False, "error": "login_id is required"}
-            if not data.get("profile"):
-                return {"ok": False, "error": "data.profile is required"}
-            if login_id in self._auth_tasks:
-                return {"ok": False, "error": "login_id already exists"}
-            self._auth_tasks[login_id] = asyncio.create_task(
-                self._demo_auth(login_id, str(data["profile"])),
-                name=f"demo-auth-{login_id}",
-            )
-            return {"ok": True}
-
-        if message_type == "auth.cancel":
-            task = self._auth_tasks.pop(login_id or "", None)
-            if task is None:
-                return {"ok": False, "error": "unknown login_id"}
-            task.cancel()
-            await self._auth_event(login_id or "", {"status": "cancelled"})
-            return {"ok": True}
 
         if message_type == "bot.start":
             kind = plans.normalize_kind(str(data.get("kind") or ""))
@@ -179,31 +148,6 @@ class DemoBotServer:
             return {"ok": True}
 
         return {"ok": False, "error": f"unsupported message type {message_type}"}
-
-    async def _demo_auth(self, login_id: str, profile: str) -> None:
-        await self._auth_event(login_id, {
-            "status": "code",
-            "message": "Demo mode: no Microsoft account is involved.",
-            "verification_uri": "https://www.microsoft.com/link",
-            "user_code": "DEMO-" + login_id.removeprefix("login_")[:6].upper(),
-            "expires_in": 900,
-        })
-        try:
-            await asyncio.sleep(2.5)
-        except asyncio.CancelledError:
-            return
-        suffix = profile.removeprefix("bs-")[:4] or "demo"
-        await self._auth_event(login_id, {
-            "status": "success",
-            "profile": profile,
-            "mc_name": "Demo" + suffix,
-            "mc_uuid": uuid.uuid4().hex,
-        })
-        self._auth_tasks.pop(login_id, None)
-
-    async def _auth_event(self, login_id: str, data: dict) -> None:
-        if self._on_auth is not None:
-            await self._on_auth({"type": "event.auth", "login_id": login_id, "data": data})
 
     async def _tick(self, bot_id: str) -> None:
         while True:

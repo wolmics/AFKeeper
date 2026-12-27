@@ -85,9 +85,6 @@ namespace botserver
                 case AuthKind::Offline:
                     TClient::Connect(address, auth_value);
                     break;
-                case AuthKind::MicrosoftProfile:
-                    TClient::ConnectMicrosoft(address, auth_value);
-                    break;
                 case AuthKind::MinecraftToken:
                     TClient::ConnectMinecraftToken(address, auth_value);
                     break;

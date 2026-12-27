@@ -21,9 +21,16 @@ tokens.
 Users can change their own password in **Settings → Change password**. It needs
 the current password and signs out the other sessions of that user.
 
-No Azure app is needed. Minecraft account links use Microsoft's public
-device-code flow: the user opens `https://www.microsoft.com/link` and enters a
-code. Website Microsoft sign-in is optional and off by default.
+Microsoft sign-in and Minecraft account linking run in WebBackend through one
+auth service. For an approved app, set `MS_CLIENT_ID` and register
+`https://<your host>/api/auth/microsoft/callback` as the redirect URI (or set
+`MS_REDIRECT_URI` to match); sign-in then opens in the browser with
+Authorization Code + PKCE. `MICROSOFT_SIGNIN=true` shows the optional website
+login button; account linking works with the same app either way. Private
+self-hosting can instead set `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` to use
+Botcraft's public app ID with the legacy device-code flow (open
+`https://www.microsoft.com/link` and enter a code). That fallback is not
+phishing-resistant and logs a warning at startup. See `.env.example`.
 
 ## Docker Compose (recommended)
 
@@ -54,6 +61,10 @@ sh scripts/fetch-botcraft.sh
      is the secret for the first-admin setup form.
    - `ADMIN_EMAILS` (optional): comma-separated allowlist for the first admin
      email. It does not promote anyone automatically.
+   - `MS_CLIENT_ID` and `MS_REDIRECT_URI` (or `MS_TENANT`/`MS_CLIENT_SECRET`):
+     approved Microsoft app for browser PKCE sign-in and account linking. For
+     private self-hosting only, `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` enables the
+     legacy device-code fallback instead (leave `MS_CLIENT_ID` empty).
 
 2. Start the stack:
 
@@ -111,12 +122,17 @@ self-signed certificate. Optional mutual TLS: add `--tls-client-ca <pem>` to the
 Two named volumes hold all state:
 
 - `backend-data`: the SQLite database (`/data/backend.db`). Contains users,
-  sessions, invite/reset token hashes, accounts, bots and audit log.
-- `botserver-data`: `/app`, with Botcraft's login cache
-  (`botcraft_cached_credentials.json`) and the Minecraft assets.
+  sessions, invite/reset token hashes, encrypted Microsoft and Minecraft
+  tokens, accounts, bots and audit log. This is the only place refresh tokens
+  are stored; back it up together with `TOKEN_ENCRYPTION_KEY`.
 - `botserver-certs`: the generated TLS CA and server certificate. Keep it with
   the database if you want the backend to keep trusting the old certificate;
   deleting it only makes BotServer generate a new one on the next start.
+
+BotServer keeps no login cache: the backend sends a short-lived Minecraft
+access token for each bot start or restart. Microsoft sign-in and account
+linking run in the backend (one auth service, browser PKCE for an approved app
+ID; see the Microsoft variables in `.env.example`).
 
 Keep `TOKEN_ENCRYPTION_KEY` safe: the database cannot decrypt stored Minecraft
 tokens without it. To upgrade, pull the new code and run
@@ -143,15 +159,14 @@ run `docker compose down -v` (this deletes users, accounts and bot logins).
 
    cd Botcraft/bin
    ../../BotServer/build/bin/BotServer --bind 127.0.0.1 --port 8765 \
-     --token "$BOTSERVER_TOKEN" --botcraft-auth \
+     --token "$BOTSERVER_TOKEN" \
      --tls-cert ../../certs/server.crt --tls-key ../../certs/server.key
    ```
 
-   The banner prints `wss://127.0.0.1:8765`.
-
-   `botcraft_cached_credentials.json` is created in the folder you start it
-   from, so keep that folder. The generated certificate covers `botserver`,
-   `localhost` and `127.0.0.1`; for another host name pass
+   The banner prints `wss://127.0.0.1:8765`. BotServer does not read or write
+   `botcraft_cached_credentials.json`; WebBackend owns Microsoft sign-in and
+   sends short-lived Minecraft tokens. The generated certificate covers
+   `botserver`, `localhost` and `127.0.0.1`; for another host name pass
    `EXTRA_SAN=DNS:my-host` when running the script.
 
 3. Run the backend with the environment from `.env`. Set

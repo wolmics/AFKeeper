@@ -16,8 +16,9 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import router
+from .auth_service import AuthService
 from .botserver import BotServerClient
-from .config import Config, load_config
+from .config import BOTCRAFT_CLIENT_ID, Config, load_config
 from .db import Database
 from .demo import DemoBotServer
 from .errors import ServiceError
@@ -44,7 +45,19 @@ def create_app(
     owns_botserver = botserver is None
     db = Database(config.db_path)
     box = SecretBox(config.encryption_key)
-    ms = microsoft or MicrosoftAuth()
+    if microsoft is not None:
+        ms = microsoft
+    elif config.auth_mode == "pkce":
+        ms = MicrosoftAuth(
+            client_id=config.ms_client_id,
+            client_secret=config.ms_client_secret,
+            tenant=config.ms_tenant,
+            redirect_uri=config.ms_redirect,
+        )
+    elif config.auth_mode == "device":
+        ms = MicrosoftAuth(legacy_device=True, redirect_uri=config.ms_redirect)
+    else:
+        ms = MicrosoftAuth()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -56,17 +69,18 @@ def create_app(
                 client = DemoBotServer(
                     on_event=service.on_event,
                     on_sync=service.on_sync,
-                    on_auth=service.on_auth,
                 )
             elif config.botserver_url:
                 client = BotServerClient(
                     config,
                     on_event=service.on_event,
                     on_sync=service.on_sync,
-                    on_auth=service.on_auth,
                 )
         service.bots = client
         app.state.service = service
+        app.state.auth = AuthService(
+            config, db, box, ms, on_accounts_changed=service.accounts_changed
+        )
 
         await service.start()
         if client is not None:
@@ -75,6 +89,19 @@ def create_app(
             log.warning(
                 "DEMO MODE: simulated Minecraft accounts and bots; "
                 "never expose this process beyond loopback"
+            )
+        if config.auth_mode == "pkce":
+            log.info(
+                "Microsoft sign-in mode: Authorization Code + PKCE (app %s, tenant %s)",
+                config.ms_client_id,
+                config.ms_tenant,
+            )
+        elif config.auth_mode == "device":
+            log.warning(
+                "LEGACY Microsoft sign-in: Botcraft public app %s with device code. "
+                "It is not phishing-resistant; use MS_CLIENT_ID with an approved app "
+                "for browser PKCE sign-in.",
+                BOTCRAFT_CLIENT_ID,
             )
         if config.admin_emails:
             log.info("admin setup allowlist: %s", ", ".join(config.admin_emails))

@@ -4,7 +4,7 @@
 """Authenticated WebSocket client for BotServer.
 
 BotServer is the only component that holds Minecraft game state. This client
-speaks protocol version 3, correlates request/reply pairs by id, keeps a
+speaks protocol version 4, correlates request/reply pairs by id, keeps a
 last-known snapshot of every bot and forwards events to the service.
 
 Transport rules are enforced here, not left to configuration comments: a
@@ -31,7 +31,7 @@ from .config import Config, is_loopback
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 
 class BotServerError(RuntimeError):
@@ -44,13 +44,11 @@ class BotServerClient:
         config: Config,
         on_event: Callable[[dict], Awaitable[None]] | None = None,
         on_sync: Callable[[dict[str, dict]], Awaitable[None]] | None = None,
-        on_auth: Callable[[dict], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._url = config.botserver_url
         self._on_event = on_event
         self._on_sync = on_sync
-        self._on_auth = on_auth
 
         parsed = urlparse(self._url)
         if parsed.scheme == "ws" and not is_loopback(self._url) \
@@ -264,14 +262,6 @@ class BotServerClient:
             return
 
         message_type = message.get("type", "")
-        if message_type == "event.auth":
-            if self._on_auth is not None:
-                try:
-                    await self._on_auth(message)
-                except Exception:
-                    log.exception("bot auth event handler failed")
-            return
-
         bot_id = message.get("bot_id")
         if message_type == "sync":
             self._validate_sync(message)

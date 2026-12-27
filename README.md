@@ -28,6 +28,11 @@ licensed under the [GNU GPL v3](LICENSE).
   version in the API and database.
 - **Safety stops.** Each bot can disconnect for good when its health drops to a
   set value. Bots reconnect after a disconnect.
+- **Safe Microsoft sign-in.** One auth service handles website Microsoft login
+  and Minecraft account links. An approved app ID uses browser PKCE; refresh
+  and Minecraft tokens are encrypted, pending secrets are single-use, and
+  BotServer receives only short-lived Minecraft tokens. A private legacy
+  device-code fallback for Botcraft's public app sits behind an explicit flag.
 - **Live view.** Start and stop bots, read chat, send commands, link Minecraft
   accounts and manage users from the website.
 - **Private network link.** WebBackend talks to BotServer over `wss://` with a

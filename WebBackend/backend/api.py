@@ -5,9 +5,12 @@
 
 Auth model:
 * email + password accounts (scrypt hashes), plus optional Microsoft sign-in
-  with the public device-code flow (no Azure app, no redirect URI)
+  through one auth service: browser Authorization Code + PKCE for an approved
+  app, or the legacy Botcraft public device-code fallback behind an explicit
+  private-hosting flag
 * opaque session cookie (HttpOnly, SameSite=Lax), only its SHA-256 is stored
-* device sign-in codes are polled server-side and never reach the browser
+* OAuth state and binder values are stored as hashes; PKCE verifiers and
+  legacy device codes are encrypted and consumed atomically
 * state-changing requests are checked against an Origin allowlist
 """
 
@@ -21,12 +24,18 @@ import secrets
 import sqlite3
 import uuid
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import accounts, audit, plans, user_tokens, users
+from .auth_service import (
+    MS_BINDER_COOKIE,
+    MS_BINDER_PATH,
+    AuthService,
+)
 from .botserver import BotServerClient
 from .config import Config
 from .db import Database, now
@@ -38,9 +47,7 @@ from .errors import (
     ReauthRequired,
     ServiceError,
     Unauthorized,
-    UpstreamError,
 )
-from .microsoft import AuthError, MicrosoftAuth
 from .security import DUMMY_PASSWORD_HASH, new_token, token_hash, verify_password
 from .service import BotService
 
@@ -66,8 +73,8 @@ def get_db(request: Request) -> Database:
     return request.app.state.db
 
 
-def get_microsoft(request: Request) -> MicrosoftAuth:
-    return request.app.state.microsoft
+def get_auth(request: Request) -> AuthService:
+    return request.app.state.auth
 
 
 def _session_user(request: Request) -> users.User | None:
@@ -166,7 +173,10 @@ class AuthStartIn(BaseModel):
 
 class AuthStartOut(BaseModel):
     flow_id: str
+    mode: str = "login"
+    auth_mode: str = ""
     status: str
+    authorization_url: str = ""
     verification_uri: str = ""
     user_code: str = ""
     message: str = ""
@@ -204,19 +214,6 @@ class MeOut(BaseModel):
     plan: dict[str, Any]
     usage: UsageOut
     accounts: list[AccountOut]
-
-
-class BotcraftFlowOut(BaseModel):
-    login_id: str
-    status: str
-    profile: str
-    verification_uri: str
-    user_code: str
-    message: str
-    expires_at: int
-    account_id: str | None
-    error: str | None
-    account: AccountOut | None = None
 
 
 class BotStartIn(BaseModel):
@@ -377,6 +374,7 @@ async def health(
     service: BotService = request.app.state.service
     client: BotServerClient | None = service.bots
     connected = bool(client and client.connected)
+    ms_ready = bool(not config.demo_mode and config.microsoft_configured)
     capabilities: list[str] = []
     if connected and client is not None:
         caps_by_kind = getattr(client, "capabilities", None)
@@ -401,10 +399,10 @@ async def health(
         "demo_mode": config.demo_mode,
         "password_signin": True,
         "registration": config.registration_enabled,
-        "microsoft_signin": bool(
-            not config.demo_mode and config.microsoft_configured
-        ),
-        "botcraft_auth": service.botcraft_auth_available(),
+        "microsoft_signin": bool(ms_ready and config.microsoft_signin),
+        "microsoft_auth": ms_ready,
+        "microsoft_auth_mode": config.auth_mode if ms_ready else None,
+        "microsoft_legacy": bool(ms_ready and config.auth_mode == "device"),
         "setup_required": not users.has_active_admin(service.db),
         "password_min_length": config.password_min_length,
         "presets": plans.preset_list(),
@@ -545,103 +543,68 @@ async def login(
 async def auth_start(
     payload: AuthStartIn,
     request: Request,
-    service: BotService = Depends(get_service),
+    response: Response,
     config: Config = Depends(get_config),
-    microsoft: MicrosoftAuth = Depends(get_microsoft),
+    auth: AuthService = Depends(get_auth),
 ) -> AuthStartOut:
-    if config.demo_mode:
-        raise ServiceError("Microsoft sign-in is disabled in demo mode")
-    if not config.microsoft_configured:
-        raise ServiceError(
-            "Microsoft sign-in is disabled on this server; sign in with email and password"
-        )
-
-    user = _session_user(request)
-    if payload.mode == "link" and user is None:
-        raise Unauthorized("sign-in required to link another account")
-    if payload.mode == "link" and user is not None:
-        plan = plans.plan_for(user)
-        if accounts.count_accounts(service.db, user.id) >= plan.max_accounts:
-            raise Conflict(f"your plan allows at most {plan.max_accounts} linked accounts")
-
     limiter = request.app.state.limiter
     if not limiter.allow("auth_start:" + _client_ip(request), config.auth_start_rate_limit):
         raise RateLimited("too many sign-in attempts, wait a few minutes")
-
-    try:
-        code = await microsoft.request_device_code()
-    except AuthError as failure:
-        raise UpstreamError(f"could not start the Microsoft sign-in: {failure}") from failure
-
-    flow_id = "msf_" + new_token(24)
-    timestamp = now()
-    with service.db.connect() as connection:
-        connection.execute("DELETE FROM ms_flows WHERE expires_at < ?", (timestamp - 86400,))
-        connection.execute(
-            "INSERT INTO ms_flows(flow_id, mode, user_id, device_code, interval_s, "
-            "status, next_poll_at, created_at, expires_at) VALUES (?, ?, ?, ?, ?, "
-            "'pending', 0, ?, ?)",
-            (
-                flow_id,
-                payload.mode,
-                user.id if user else None,
-                code.device_code,
-                code.interval,
-                timestamp,
-                timestamp + code.expires_in,
-            ),
+    flow, binder = await auth.start(payload.mode, _session_user(request))
+    if binder:
+        response.set_cookie(
+            MS_BINDER_COOKIE,
+            binder,
+            max_age=config.ms_flow_ttl_s,
+            httponly=True,
+            secure=config.cookie_secure,
+            samesite="lax",
+            path=MS_BINDER_PATH,
         )
-    return AuthStartOut(
-        flow_id=flow_id,
-        status="pending",
-        verification_uri=code.verification_uri,
-        user_code=code.user_code,
-        message=code.message,
-        expires_in=code.expires_in,
-        interval=code.interval,
+    return AuthStartOut(**flow)
+
+
+def _frontend_base(config: Config) -> str:
+    return (config.frontend_url or config.public_url).rstrip("/")
+
+
+@router.get("/auth/microsoft/callback")
+async def auth_callback(
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+    error_description: str = "",
+    service: BotService = Depends(get_service),
+    config: Config = Depends(get_config),
+    auth: AuthService = Depends(get_auth),
+) -> RedirectResponse:
+    """Finish browser Authorization Code + PKCE sign-in and return to the app."""
+    if config.demo_mode or not config.microsoft_configured:
+        raise NotFound("not found")
+    result = await auth.callback(
+        state=state,
+        code=code,
+        error=error,
+        error_description=error_description,
+        binder=request.cookies.get(MS_BINDER_COOKIE, ""),
     )
-
-
-def _flow_row(service: BotService, flow_id: str) -> sqlite3.Row | None:
-    with service.db.connect() as connection:
-        return connection.execute(
-            "SELECT * FROM ms_flows WHERE flow_id = ?", (flow_id,)
-        ).fetchone()
-
-
-def _auth_flow_out(row: sqlite3.Row) -> AuthStartOut:
-    return AuthStartOut(
-        flow_id=row["flow_id"],
-        status=row["status"],
-        interval=int(row["interval_s"] or 5),
-        error=row["error"],
-        account_id=row["account_id"],
+    base = _frontend_base(config)
+    target = (
+        f"{base}/?ms_flow={quote(result.flow_id, safe='')}"
+        if result.flow_id
+        else f"{base}/?ms_auth_error=invalid"
     )
-
-
-def _finish_flow(
-    service: BotService, flow_id: str, status: str, error: str | None = None,
-    *, user_id: str | None = None, account_id: str | None = None,
-) -> None:
-    with service.db.connect() as connection:
-        if user_id is not None:
-            connection.execute(
-                "UPDATE ms_flows SET status = ?, error = ?, device_code = '', "
-                "user_id = ?, account_id = ? WHERE flow_id = ?",
-                (status, error, user_id, account_id, flow_id),
+    redirect = RedirectResponse(target, status_code=303)
+    _clear_cookie(redirect, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
+    if result.login_user_id:
+        with service.db.connect() as connection:
+            session_token = _create_session(
+                connection, result.login_user_id, request, config
             )
-        elif account_id is not None:
-            connection.execute(
-                "UPDATE ms_flows SET status = ?, error = ?, device_code = '', "
-                "account_id = ? WHERE flow_id = ?",
-                (status, error, account_id, flow_id),
-            )
-        else:
-            connection.execute(
-                "UPDATE ms_flows SET status = ?, error = ?, device_code = '' "
-                "WHERE flow_id = ?",
-                (status, error, flow_id),
-            )
+        _session_cookie(redirect, session_token, config)
+        log.info("Microsoft sign-in completed for %s", result.login_user_id)
+    return redirect
 
 
 @router.get("/auth/microsoft/{flow_id}", response_model=AuthStartOut)
@@ -651,75 +614,19 @@ async def auth_poll(
     response: Response,
     service: BotService = Depends(get_service),
     config: Config = Depends(get_config),
-    microsoft: MicrosoftAuth = Depends(get_microsoft),
+    auth: AuthService = Depends(get_auth),
 ) -> AuthStartOut:
     if config.demo_mode or not config.microsoft_configured:
         raise NotFound("not found")
-
-    row = _flow_row(service, flow_id)
-    if row is None:
-        raise NotFound("sign-in not found")
-    user = _session_user(request)
-    if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
-        raise NotFound("sign-in not found")
-    if row["status"] != "pending":
-        return _auth_flow_out(row)
-
-    timestamp = now()
-    if int(row["expires_at"]) <= timestamp:
-        _finish_flow(service, flow_id, "error", "the Microsoft sign-in code expired; start again")
-        return _auth_flow_out(_flow_row(service, flow_id))
-
-    if timestamp < int(row["next_poll_at"]):
-        return _auth_flow_out(row)
-
-    with service.db.connect() as connection:
-        connection.execute(
-            "UPDATE ms_flows SET next_poll_at = ? WHERE flow_id = ?",
-            (timestamp + max(1, int(row["interval_s"] or 5)), flow_id),
-        )
-
-    try:
-        msa = await microsoft.poll_device_code(row["device_code"])
-    except AuthError as failure:
-        log.info("Microsoft sign-in failed: %s", failure)
-        _finish_flow(service, flow_id, "error", str(failure))
-        return _auth_flow_out(_flow_row(service, flow_id))
-    if msa is None:
-        return _auth_flow_out(row)
-
-    try:
-        if row["mode"] == "link":
-            owner = users.get_user(service.db, row["user_id"])
-            account_id = await accounts.complete_link(
-                service.db,
-                service.box,
-                microsoft,
-                row["user_id"],
-                msa,
-                max_accounts=plans.plan_for(owner).max_accounts,
-            )
-            _finish_flow(service, flow_id, "complete", account_id=account_id)
-            service.accounts_changed(row["user_id"])
-            return _auth_flow_out(_flow_row(service, flow_id))
-
-        user_id, account_id, _ = await accounts.complete_login(
-            service.db, service.box, microsoft, msa, default_preset=config.default_preset
-        )
+    result = await auth.poll(flow_id, _session_user(request))
+    if result.login_user_id:
         with service.db.connect() as connection:
-            session_token = _create_session(connection, user_id, request, config)
-        _finish_flow(service, flow_id, "complete", user_id=user_id, account_id=account_id)
+            session_token = _create_session(
+                connection, result.login_user_id, request, config
+            )
         _session_cookie(response, session_token, config)
-        log.info("Microsoft sign-in completed for %s", user_id)
-    except ServiceError as failure:
-        _finish_flow(service, flow_id, "error", str(failure))
-    except AuthError as failure:
-        log.warning("Microsoft sign-in failed: %s", failure)
-        _finish_flow(service, flow_id, "error", str(failure))
-    except Exception:
-        log.exception("Microsoft sign-in flow failed")
-        _finish_flow(service, flow_id, "error", "the sign-in failed; start again")
-    return _auth_flow_out(_flow_row(service, flow_id))
+        log.info("Microsoft sign-in completed for %s", result.login_user_id)
+    return AuthStartOut(**result.flow)
 
 
 @router.delete("/auth/microsoft/{flow_id}", status_code=204,
@@ -727,20 +634,15 @@ async def auth_poll(
 async def auth_cancel(
     flow_id: str,
     request: Request,
-    service: BotService = Depends(get_service),
     config: Config = Depends(get_config),
+    auth: AuthService = Depends(get_auth),
 ) -> Response:
     if config.demo_mode or not config.microsoft_configured:
         raise NotFound("not found")
-    user = _session_user(request)
-    row = _flow_row(service, flow_id)
-    if row is None:
-        raise NotFound("sign-in not found")
-    if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
-        raise NotFound("sign-in not found")
-    with service.db.connect() as connection:
-        connection.execute("DELETE FROM ms_flows WHERE flow_id = ?", (flow_id,))
-    return Response(status_code=204)
+    auth.cancel(flow_id, _session_user(request))
+    response = Response(status_code=204)
+    _clear_cookie(response, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
+    return response
 
 
 class DemoLoginIn(BaseModel):
@@ -884,43 +786,6 @@ async def remove_account(
     service: BotService = Depends(get_service),
 ) -> Response:
     accounts.delete_account(service.db, user.id, account_id)
-    return Response(status_code=204)
-
-
-@router.post("/accounts/botcraft/start", response_model=BotcraftFlowOut, status_code=201,
-             dependencies=[Depends(require_same_origin)])
-async def start_botcraft_login(
-    user: users.User = Depends(current_user),
-    service: BotService = Depends(get_service),
-) -> BotcraftFlowOut:
-    flow = await service.start_botcraft_login(user)
-    return BotcraftFlowOut(**flow)
-
-
-@router.get("/accounts/botcraft/{login_id}", response_model=BotcraftFlowOut)
-async def get_botcraft_login(
-    login_id: str,
-    user: users.User = Depends(current_user),
-    service: BotService = Depends(get_service),
-) -> BotcraftFlowOut:
-    flow = await service.get_botcraft_login(user.id, login_id)
-    account = None
-    if flow.get("account_id"):
-        try:
-            account = _account_out(accounts.get_account(service.db, flow["account_id"], user.id))
-        except NotFound:
-            account = None
-    return BotcraftFlowOut(**flow, account=account)
-
-
-@router.delete("/accounts/botcraft/{login_id}", status_code=204,
-               dependencies=[Depends(require_same_origin)])
-async def cancel_botcraft_login(
-    login_id: str,
-    user: users.User = Depends(current_user),
-    service: BotService = Depends(get_service),
-) -> Response:
-    await service.cancel_botcraft_login(user.id, login_id)
     return Response(status_code=204)
 
 

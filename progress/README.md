@@ -12,16 +12,29 @@ The project is a working private beta.
 
 - **BotServer (C++)**: runs `CONNECTION` (light) and `SMART` (full) bots on
   Minecraft 26.2. Smart commands are follow, unfollow, goto, say and cancel. It
-  has low-health disconnect, reconnect, Botcraft device-code sign-in, TLS and
-  optional mutual TLS. Old `AFK`/`ACTIVE` names are accepted as aliases.
-- **WebBackend (Python/FastAPI)**: owns website users, Minecraft account links,
-  limits, admin tools, sessions and the bot API. It uses SQLite.
+  has low-health disconnect, reconnect, TLS and optional mutual TLS. It accepts
+  only `offline` or short-lived Minecraft `token` auth and keeps no Botcraft
+  credential cache. Old `AFK`/`ACTIVE` names are accepted as aliases.
+- **WebBackend (Python/FastAPI)**: owns the single Microsoft auth service
+  (browser PKCE for an approved app; private legacy device-code fallback behind
+  an explicit flag), website users, encrypted Minecraft account tokens, limits,
+  admin tools, sessions and the bot API. It uses SQLite.
 - **Website**: static HTML/CSS/JS served by the backend. It has a landing page,
   dashboard and admin panel.
 - **Deployment**: Docker Compose for BotServer and WebBackend, generated private
   TLS certificates, volumes and self-hosting docs.
 - **Tests**: the backend test suite runs offline with a fake Microsoft client
   and a fake or simulated BotServer.
+
+Done in step 5 (safe Minecraft sign-in):
+
+- One auth service in WebBackend handles website Microsoft login and Minecraft
+  account linking. Approved app IDs use Authorization Code + PKCE (S256) with
+  hashed state, an HttpOnly binder cookie and an atomic single-use callback.
+- Refresh tokens, Minecraft tokens, PKCE verifiers and legacy device codes are
+  encrypted at rest; flow secrets are cleared on completion or error.
+- BotServer protocol 4 has no sign-in messages and accepts only `offline` or
+  short-lived `token` auth. Old Botcraft-cache accounts need a re-link.
 
 Done in step 4 (real bot kinds):
 
@@ -156,7 +169,7 @@ Accepted design:
 | 2 | Invite-only accounts: first admin setup, admin-created users, one-time invite links, disable/enable, reset links, session revocation, last-admin guard, audit log | Done |
 | 3 | Admin-managed quotas: presets and per-user limits, enforced on link, start, command and restore | Done |
 | 4 | Real bot kinds: light connection-only bot and full Smart bot, capability reporting, cancellable commands | Done |
-| 5 | Safe Minecraft sign-in: one auth service, approved app ID, browser PKCE, encrypted tokens and atomic cache | Not started |
+| 5 | Safe Minecraft sign-in: one auth service, approved app ID, browser PKCE, encrypted tokens and atomic cache | Done |
 | 6 | Version workers: scheduler, on-demand worker images, version adapters, isolated processes, central token handoff | Not started |
 | 7 | Version matrix: CI images and live vanilla tests, version picker and honest support labels | Not started |
 | 8 | Isolation and abuse hardening: block internal targets, mTLS by default, strict CSP, non-root containers, persistent rate limits | Not started |
@@ -173,11 +186,14 @@ internet exposure.
   database, with aliases during migration. Step 6 can use the `mc_version` and
   `capabilities` fields from BotServer to route bots to the matching version
   worker.
-- Step 5 needs calendar time for the Minecraft app allowlist review. Start it
-  early. Private self-hosting may keep Botcraft's upstream app ID behind an
-  explicit warning flag.
-- Step 6 should not share `botcraft_cached_credentials.json` between workers.
-  Botcraft reads and writes it without locking or atomic replace.
+- Step 5 is done in code with an approved-app PKCE path and a private legacy
+  device-code fallback behind `MS_ALLOW_BOTCRAFT_CLIENT_ID=true`. Before public
+  sign-in, finish the Microsoft app allowlist review and run a live sign-in
+  with the approved app ID; live Microsoft and Minecraft sign-in were not
+  tested here.
+- Step 6 workers must not share Botcraft's cache. BotServer no longer reads or
+  writes `botcraft_cached_credentials.json`; WebBackend is the only token
+  store and sends short-lived Minecraft tokens per bot start/restart.
 - Keep the single-backend-process rule until rate limits, locks and flows move
   to a shared store.
 
@@ -266,3 +282,44 @@ internet exposure.
     `C:/coding` path, so no in-place CMake rebuild was possible). A local
     protocol smoke check passed. A live Minecraft connection was not tested.
   - Not done yet: steps 5-10.
+- **2026-12-27**: Finished step 5 (safe Minecraft sign-in).
+  - WebBackend now has one auth service (`backend/auth_service.py`) for
+    website Microsoft login and Minecraft account linking. BotServer's
+    Botcraft sign-in (`BotAuth`, `auth.start`/`auth.cancel`/`event.auth`,
+    `profile` auth, `--botcraft-auth`) and `/api/accounts/botcraft/*` are
+    removed; BotServer protocol is now 4 and accepts only `offline` or
+    short-lived `token` auth.
+  - Approved app path: `MS_CLIENT_ID`, optional `MS_CLIENT_SECRET`, `MS_TENANT`,
+    `MS_REDIRECT_URI`, `MS_FLOW_TTL_S`, browser Authorization Code + PKCE
+    (S256) with `GET /api/auth/microsoft/callback`. State and binder values
+    are stored as SHA-256 hashes, the verifier and legacy device code are
+    encrypted with AAD bound to the flow id, the browser holds an HttpOnly
+    `SameSite=Lax` binder cookie, and the callback consumes the flow in one
+    atomic UPDATE. Replays never create a second session; flow secrets are
+    cleared on completion or error.
+  - Private fallback: Botcraft's public app ID and device-code flow require
+    `MS_ALLOW_BOTCRAFT_CLIENT_ID=true`; startup logs a warning and setting
+    Botcraft's ID in `MS_CLIENT_ID` without the flag is a config error.
+    `MICROSOFT_SIGNIN=true` only shows the optional login button; account
+    linking uses the configured app.
+  - Schema version 6 (`_migrate_v5`): new `ms_flows` columns and unique
+    `state_hash` index, plaintext old flows dropped, `auth_flows` dropped,
+    `token_source='botcraft'` accounts marked `reauth_required` to re-link.
+    Tokens refresh with the client that issued them (`pkce` v2 tenant endpoint
+    or legacy login.live.com); concurrent refreshes share one request under
+    the per-account lock and SQLite updates are single transactions. BotServer
+    and deploy no longer keep or mount a Botcraft credential cache.
+  - Website: account linking opens Microsoft in the browser for PKCE (device
+    code modal only for the legacy fallback), `?ms_flow=`/`?ms_auth_error=`
+    return handling, health-driven sign-in text, account source/status labels,
+    and new safety copy.
+  - Checked locally: 99 backend tests pass (including new PKCE state, binder,
+    replay, expiry, link owner, legacy device, Microsoft HTTP shape, config
+    validation, schema v5 migration, refresh source and concurrent refresh
+    tests); `node --check WebBackend/web/app.js` passes; BotServer sources
+    compile and link against the prebuilt Botcraft libraries with Visual
+    Studio 2022; local protocol smoke check passes (sync protocol 4,
+    `low-health-disconnect` only, `auth.start`/`auth.cancel` rejected,
+    `profile` auth rejected, offline start/stop). Docker, GitHub CI and a live
+    Microsoft/Minecraft sign-in were not run here.
+  - Not done yet: steps 6-10.

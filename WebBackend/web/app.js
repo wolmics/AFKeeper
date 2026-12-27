@@ -19,6 +19,8 @@ const state = {
   bannerTimer: null,
   inviteToken: null,
   invitePurpose: "invite",
+  msFlowId: null,
+  msAuthError: null,
   presets: [],
 };
 
@@ -174,6 +176,12 @@ function applyHealthUi() {
   const registration = Boolean(health.registration);
   $("demo-login-box").classList.toggle("hidden", !health.demo_mode);
   $("microsoft-login-box").classList.toggle("hidden", !health.microsoft_signin);
+  const loginHint = $("microsoft-login-hint");
+  if (loginHint) {
+    loginHint.textContent = health.microsoft_legacy
+      ? "Legacy private mode: uses Botcraft's public app with a device code. Open microsoft.com/link and enter the code shown. This is not phishing-resistant."
+      : "Opens Microsoft sign-in in this browser (Authorization Code + PKCE). Tokens stay encrypted on this server.";
+  }
   $("auth-register-tab").classList.toggle("hidden", !registration);
   $("hero-register-button").classList.toggle("hidden", !registration);
   $("login-register-hint").classList.toggle("hidden", !registration);
@@ -309,7 +317,7 @@ function renderSettings() {
   text("settings-plan", `${plan.name} · ${plan.max_accounts} accounts · ${plan.max_bots} bots · ${plan.max_smart_bots} Smart`);
   text("settings-auth", me.has_password
     ? "Email and password"
-    : isDemo ? "Demo sign-in" : "Microsoft device-code sign-in");
+    : isDemo ? "Demo sign-in" : "Microsoft sign-in");
 
   const hasPassword = Boolean(me.has_password);
   $("password-form").classList.toggle("hidden", !hasPassword);
@@ -346,30 +354,26 @@ function renderAccounts() {
 
     const source = document.createElement("td");
     source.textContent = account.auth_source === "botcraft"
-      ? "Botcraft"
+      ? "Botcraft (old)"
       : account.auth_source === "demo"
         ? "Simulated"
-        : "Microsoft token";
+        : account.auth_source === "pkce"
+          ? "Microsoft sign-in"
+          : "Microsoft (legacy)";
 
     const status = document.createElement("td");
     if (account.reauth_required) {
       status.textContent = "Needs re-link";
       status.className = "state-reconnecting";
-    } else if (account.auth_source === "botcraft") {
-      status.textContent = "Linked";
-      status.className = "state-connected";
     } else if (account.auth_source === "demo") {
       status.textContent = "Simulated";
     } else {
-      status.textContent = "Token cached";
+      status.textContent = "Linked";
       status.className = "state-connected";
     }
 
     const session = document.createElement("td");
-    if (account.auth_source === "botcraft") {
-      session.textContent = "Botcraft cache";
-      session.className = "muted";
-    } else if (account.auth_source === "demo") {
+    if (account.auth_source === "demo") {
       session.textContent = "None";
       session.className = "muted";
     } else if (account.mc_token_expires_at) {
@@ -399,31 +403,35 @@ function renderAccounts() {
   }
 
   const full = accounts.length >= plan.max_accounts;
-  $("add-botcraft").disabled = full || !(state.health && state.health.botcraft_auth);
-  $("add-botcraft").textContent = full
+  const health = state.health;
+  const demo = Boolean(health && health.demo_mode);
+  const canLink = Boolean(health && health.microsoft_auth && !demo);
+  $("add-account").classList.toggle("hidden", demo);
+  $("add-account").disabled = full || !canLink;
+  $("add-account").textContent = full
     ? `Account limit reached (${plan.max_accounts})`
-    : "Link a Minecraft account";
-  $("add-microsoft").disabled = full;
+    : canLink ? "Link a Minecraft account" : "Minecraft sign-in is not configured";
 
-  if (!state.health) {
-    text("botcraft-note", "Loading sign-in capabilities…");
-  } else if (!state.health.botcraft_auth) {
-    text("botcraft-note", state.health.bot_server.connected
-      ? "BotServer was started without --botcraft-auth; restart it with that flag to enable account linking."
-      : "BotServer is not connected, so account linking is unavailable.");
+  if (!health) {
+    text("account-note", "Loading sign-in capabilities…");
+  } else if (demo) {
+    text("account-note", "Demo mode: create simulated accounts below. No Microsoft sign-in is involved.");
+  } else if (!health.microsoft_auth) {
+    text("account-note",
+      "Minecraft account linking is off. Set MS_CLIENT_ID and MS_REDIRECT_URI for an approved " +
+      "Microsoft app, or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for the private legacy device-code fallback.");
+  } else if (health.microsoft_legacy) {
+    text("account-note",
+      "Legacy private mode: sign-in uses Botcraft's public app ID and a device code. This is not " +
+      "phishing-resistant. Set MS_CLIENT_ID to use an approved app with browser sign-in.");
   } else {
-    const microsoftNote = state.health.microsoft_signin
-      ? " The Microsoft sign-in button uses the same device-code flow in this backend " +
-        "and keeps the token encrypted in this site's database."
-      : "";
-    text("botcraft-note",
-      "Sign-in runs inside BotServer with Botcraft's device flow; no Azure app registration " +
-      "is needed. Botcraft keeps the refresh token in its own cache; this site only stores " +
-      "the profile key." + microsoftNote);
+    text("account-note",
+      "Microsoft sign-in opens in this browser with Authorization Code + PKCE. Refresh and Minecraft " +
+      "tokens are stored encrypted in this site's database; BotServer receives only short-lived " +
+      "Minecraft tokens.");
   }
 
-  $("demo-account-form").classList.toggle("hidden", !(state.health && state.health.demo_mode));
-  $("add-microsoft").classList.toggle("hidden", !(state.health && state.health.microsoft_signin));
+  $("demo-account-form").classList.toggle("hidden", !demo);
 
   renderAccountOptions();
 }
@@ -717,20 +725,10 @@ async function sendCommand(event) {
   }
 }
 
-/* ---------- device-code sign-in flows (Botcraft and Microsoft) ---------- */
+/* ---------- Microsoft sign-in flows (browser PKCE or legacy device code) ---------- */
 
 function flowBase(flow) {
-  return flow.kind.startsWith("microsoft") ? "/auth/microsoft/" : "/accounts/botcraft/";
-}
-
-async function startBotcraftLink() {
-  clearBanner();
-  try {
-    const flow = await api("/accounts/botcraft/start", { method: "POST" });
-    openFlow(flow, "botcraft", "Link a Minecraft account");
-  } catch (error) {
-    banner(error.message);
-  }
+  return "/auth/microsoft/";
 }
 
 async function startMicrosoftFlow(mode) {
@@ -740,6 +738,10 @@ async function startMicrosoftFlow(mode) {
       method: "POST",
       body: JSON.stringify({ mode }),
     });
+    if (flow.authorization_url) {
+      window.location.assign(flow.authorization_url);
+      return;
+    }
     openFlow(
       flow,
       mode === "login" ? "microsoft-login" : "microsoft-link",
@@ -751,7 +753,7 @@ async function startMicrosoftFlow(mode) {
 }
 
 function openFlow(flow, kind, title) {
-  state.flow = { ...flow, id: flow.flow_id || flow.login_id, kind };
+  state.flow = { ...flow, id: flow.flow_id, kind };
   stopFlowTimer();
   text("modal-title", title || "Link a Minecraft account");
   show("modal");
@@ -780,8 +782,10 @@ function renderFlow(flow) {
     text("flow-status", "Sign-in cancelled.");
   } else if (flow.user_code) {
     text("flow-status", "Waiting for Microsoft sign-in…");
+  } else if (flow.auth_mode === "pkce") {
+    text("flow-status", "Waiting for Microsoft sign-in in the browser…");
   } else {
-    text("flow-status", "Starting the Botcraft sign-in…");
+    text("flow-status", "Starting the Microsoft sign-in…");
   }
 
   $("flow-code-box").classList.toggle("hidden", !flow.user_code);
@@ -799,21 +803,14 @@ function renderFlow(flow) {
 }
 
 async function finishFlow(flow) {
+  closeFlow(false);
   if (flow.kind === "microsoft-login") {
-    closeFlow(false);
     await enterApp();
     banner("Signed in.", "ok", true);
     return;
   }
-  if (flow.kind === "microsoft-link") {
-    closeFlow(false);
-    await loadMe();
-    banner("Minecraft account linked.", "ok", true);
-    return;
-  }
   await loadMe();
   banner("Minecraft account linked.", "ok", true);
-  setTimeout(() => closeFlow(false), 1200);
 }
 
 async function pollFlow() {
@@ -823,6 +820,8 @@ async function pollFlow() {
     const result = await api(flowBase(current) + current.id);
     const merged = {
       ...current,
+      mode: result.mode || current.mode,
+      auth_mode: result.auth_mode || current.auth_mode,
       status: result.status,
       error: result.error,
       account_id: result.account_id,
@@ -1201,10 +1200,6 @@ function connectEvents() {
       loadMe().catch(() => {});
       return;
     }
-    if (type === "event.auth" && state.flow && message.login_id === state.flow.login_id) {
-      pollFlow();
-      return;
-    }
     if (type === "event.status" || type === "event.kicked") {
       loadBots().catch(() => {});
     }
@@ -1240,6 +1235,8 @@ async function boot() {
   const reset = params.get("reset");
   state.inviteToken = invite || reset || null;
   state.invitePurpose = reset && !invite ? "reset" : "invite";
+  state.msFlowId = params.get("ms_flow");
+  state.msAuthError = params.get("ms_auth_error");
   applyHealthUi();
 
   // Auth tabs, including the inline "Create one" link and the hero button.
@@ -1406,8 +1403,7 @@ async function boot() {
     }
   };
 
-  $("add-botcraft").onclick = startBotcraftLink;
-  $("add-microsoft").onclick = () => startMicrosoftFlow("link");
+  $("add-account").onclick = () => startMicrosoftFlow("link");
 
   $("demo-account-form").onsubmit = async (event) => {
     event.preventDefault();
@@ -1514,6 +1510,11 @@ async function boot() {
     return;
   }
 
+  if (state.msFlowId || state.msAuthError) {
+    const handled = await handleMicrosoftReturn();
+    if (handled) return;
+  }
+
   try {
     await enterApp();
   } catch (error) {
@@ -1525,6 +1526,59 @@ async function boot() {
     if (document.hidden || !state.me) return;
     await Promise.allSettled([loadBots(), loadHealth()]);
   }, 4000);
+}
+
+async function handleMicrosoftReturn() {
+  const errorCode = state.msAuthError;
+  const flowId = state.msFlowId;
+  state.msAuthError = null;
+  state.msFlowId = null;
+  history.replaceState(null, "", "/");
+  if (errorCode) {
+    banner("Microsoft sign-in link is invalid or expired. Start again.");
+    return false;
+  }
+  if (!flowId) return false;
+
+  let flow;
+  try {
+    flow = await api(`/auth/microsoft/${encodeURIComponent(flowId)}`);
+  } catch (error) {
+    banner(error.message || "Could not complete the Microsoft sign-in.");
+    return false;
+  }
+
+  if (flow.status === "complete") {
+    if (flow.mode === "login") {
+      try {
+        await enterApp();
+      } catch (error) {
+        if (error.status === 401) {
+          showAuth();
+          banner("This sign-in link was already used or expired. Sign in again.");
+          return true;
+        }
+        throw error;
+      }
+      banner("Signed in.", "ok", true);
+      return true;
+    }
+    try {
+      await enterApp();
+      banner("Minecraft account linked.", "ok", true);
+    } catch (error) {
+      if (error.status === 401) {
+        showAuth();
+        banner("Sign in again to finish linking your Minecraft account.");
+      } else {
+        banner(error.message);
+      }
+    }
+    return true;
+  }
+
+  banner(flow.error || "Microsoft sign-in failed. Start again.");
+  return false;
 }
 
 async function enterApp() {

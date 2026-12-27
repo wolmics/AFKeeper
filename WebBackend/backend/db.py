@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -83,8 +83,12 @@ CREATE TABLE IF NOT EXISTS demo_users (
 CREATE TABLE IF NOT EXISTS ms_flows (
     flow_id      TEXT PRIMARY KEY,
     mode         TEXT NOT NULL,
+    auth_mode    TEXT NOT NULL DEFAULT 'device',
     user_id      TEXT REFERENCES users(id) ON DELETE CASCADE,
-    device_code  TEXT NOT NULL DEFAULT '',
+    state_hash   TEXT,
+    binder_hash  TEXT,
+    flow_secret  BLOB,
+    redirect_uri TEXT,
     interval_s   INTEGER NOT NULL DEFAULT 5,
     status       TEXT NOT NULL DEFAULT 'pending',
     error        TEXT,
@@ -128,21 +132,6 @@ CREATE TABLE IF NOT EXISTS bots (
 );
 CREATE INDEX IF NOT EXISTS bots_user_active ON bots(user_id, stopped_at);
 CREATE INDEX IF NOT EXISTS bots_account_active ON bots(account_id, stopped_at);
-
-CREATE TABLE IF NOT EXISTS auth_flows (
-    login_id         TEXT PRIMARY KEY,
-    user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    profile          TEXT NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'starting',
-    verification_uri TEXT,
-    user_code        TEXT,
-    message          TEXT,
-    expires_at       INTEGER NOT NULL,
-    account_id       TEXT REFERENCES accounts(id) ON DELETE SET NULL,
-    error            TEXT,
-    created_at       INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS auth_flows_user_id ON auth_flows(user_id);
 """
 
 
@@ -282,6 +271,37 @@ def _migrate_v4(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v5(connection: sqlite3.Connection) -> None:
+    """Step 5: one auth service with PKCE state, binder and encrypted secrets.
+
+    Old device-flow rows stored their device code in plaintext and cannot be
+    resumed safely, so they are dropped. BotServer's Botcraft-cache accounts
+    have no local token and must be linked again through Microsoft sign-in.
+    """
+    existing = _columns(connection, "ms_flows")
+    flow_columns = {
+        "auth_mode": "TEXT NOT NULL DEFAULT 'device'",
+        "state_hash": "TEXT",
+        "binder_hash": "TEXT",
+        "flow_secret": "BLOB",
+        "redirect_uri": "TEXT",
+    }
+    for name, ddl in flow_columns.items():
+        if name not in existing:
+            connection.execute(f"ALTER TABLE ms_flows ADD COLUMN {name} {ddl}")
+    connection.execute("DELETE FROM ms_flows")
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ms_flows_state_hash "
+        "ON ms_flows(state_hash) WHERE state_hash IS NOT NULL"
+    )
+    connection.execute("DROP TABLE IF EXISTS auth_flows")
+    connection.execute(
+        "UPDATE accounts SET reauth_required = 1, reauth_reason = ?, updated_at = ? "
+        "WHERE token_source = 'botcraft'",
+        ("linked through the old Botcraft sign-in; link the account again", int(time.time())),
+    )
+
+
 class Database:
     def __init__(self, path: str) -> None:
         self.path = str(Path(path))
@@ -305,6 +325,7 @@ class Database:
                     _migrate_v2(connection)
                     _migrate_v3(connection)
                     _migrate_v4(connection)
+                    _migrate_v5(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
@@ -313,6 +334,7 @@ class Database:
                     _migrate_v2(connection)
                     _migrate_v3(connection)
                     _migrate_v4(connection)
+                    _migrate_v5(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
@@ -320,12 +342,20 @@ class Database:
                 elif version == 3:
                     _migrate_v3(connection)
                     _migrate_v4(connection)
+                    _migrate_v5(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
                     )
                 elif version == 4:
                     _migrate_v4(connection)
+                    _migrate_v5(connection)
+                    connection.execute(
+                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                        (str(SCHEMA_VERSION),),
+                    )
+                elif version == 5:
+                    _migrate_v5(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
@@ -340,6 +370,12 @@ class Database:
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS users_email_key "
                 "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL"
+            )
+            # Created after migrations: a v5 ms_flows table gains state_hash
+            # in _migrate_v5, so the index cannot live in the fresh schema.
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ms_flows_state_hash "
+                "ON ms_flows(state_hash) WHERE state_hash IS NOT NULL"
             )
 
     @contextmanager

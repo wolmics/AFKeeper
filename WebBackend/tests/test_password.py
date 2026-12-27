@@ -165,6 +165,8 @@ def test_change_password_is_rate_limited(tmp_path, fake_microsoft, fake_botserve
         password_change_rate_limit=2,
         supervisor_interval_s=3600,
         microsoft_signin=True,
+        ms_client_id="test-client-id",
+        ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
         registration_enabled=True,
         default_preset="full",
     )

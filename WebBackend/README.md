@@ -7,8 +7,8 @@ that talks to BotServer.
 ```
 browser ──HTTPS──> WebBackend ──wss:// + token (+ mTLS)──> BotServer ──> Minecraft
                         │
-                        ├── SQLite: users, sessions, tokens, accounts, bots, audit
-                        └── Botcraft device-code sign-in over BotServer
+                        ├── SQLite: users, sessions, encrypted tokens, accounts, bots, audit
+                        └── Microsoft sign-in: one auth service (browser PKCE)
 ```
 
 ## What it does
@@ -32,16 +32,17 @@ browser ──HTTPS──> WebBackend ──wss:// + token (+ mTLS)──> BotSe
   - Custom values are allowed (`max_smart_bots <= max_bots`). Bot kinds are
     `CONNECTION` (light client) and `SMART` (full client); the old names `AFK`
     and `ACTIVE` are accepted as input aliases and stored in canonical form.
-- **Botcraft sign-in in BotServer**: linking a Minecraft account starts
-  Botcraft's Microsoft device flow (`--botcraft-auth`). Botcraft stores the
-  refresh token in its own cache and the website only keeps the profile key.
+- **Safe Microsoft sign-in and account linking**: one auth service handles
+  website Microsoft login and Minecraft account links. An approved app ID uses
+  browser Authorization Code + PKCE (S256). Refresh and Minecraft tokens are
+  encrypted in SQLite; BotServer receives only short-lived Minecraft tokens
+  and keeps no Botcraft cache. A private legacy device-code fallback for
+  Botcraft's public app stays behind an explicit warning flag.
 - **Admin panel**: create users with one-time link box and copy button, edit
   status/preset/limits/admin role, disable/enable, reset password, new invite,
   sign out sessions, running bots, stats and audit log.
 - **Bot lifecycle**: start, stop, live status, low-health disconnect, chat
   events over SSE. Bots report their Minecraft version and capabilities.
-- Microsoft sign-in for *website* accounts (separate from Minecraft links) with
-  the public device-code flow: optional toggle, off by default, no Azure app.
 - TLS (wss://) and optional mutual TLS towards BotServer. The Docker Compose
   stack in [`../deploy`](../deploy/README.md) turns it on automatically.
 
@@ -69,8 +70,11 @@ then:
 run-test.bat live
 ```
 
-Live mode starts BotServer with `--botcraft-auth`, waits for its port, and runs
-the backend with `DEMO_MODE=false`. In live mode:
+Live mode starts BotServer, waits for its port, and runs the backend with
+`DEMO_MODE=false`. `test.env` uses the private legacy device-code fallback
+for Microsoft sign-in; set `MS_CLIENT_ID` and remove
+`MS_ALLOW_BOTCRAFT_CLIENT_ID` to use an approved app with browser PKCE. In live
+mode:
 
 1. Open `http://127.0.0.1:8000/`.
 2. On the first-time setup card, create the admin with
@@ -78,8 +82,9 @@ the backend with `DEMO_MODE=false`. In live mode:
    (`test-setup-token` locally).
 3. Open **Admin → Create user**, copy the invite link and send it to the user.
 4. The user opens the link, sets a password and is signed in.
-5. Click **Link a Minecraft account**, open the displayed
-   `https://www.microsoft.com/link`, and enter the code.
+5. Click **Link a Minecraft account**. With an approved app, Microsoft
+   sign-in opens in the browser and returns to the site. With the legacy
+   fallback, open `https://www.microsoft.com/link` and enter the code shown.
 6. Start a Connection or Smart client on your server.
 
 In demo mode you can also use the demo sign-in at the bottom of the login card,
@@ -145,49 +150,76 @@ rows with `kind = 'SMART'`.
 Public registration (`REGISTRATION_ENABLED=true`, off by default) creates a
 user with `DEFAULT_PRESET` and never grants admin.
 
-## Minecraft account linking (Botcraft)
+## Microsoft sign-in and account linking
 
-`POST /api/accounts/botcraft/start` asks BotServer for `auth.start` with a new
-profile key. BotServer runs Botcraft's device flow and sends `event.auth`
-messages back:
+`backend/auth_service.py` is the single auth service for website Microsoft
+login and Minecraft account linking. `backend/microsoft.py` only talks to
+Microsoft, Xbox Live and Minecraft; `backend/accounts.py` stores tokens.
 
-1. `code` — the website shows `verification_uri` + `user_code`.
-2. `success` — the backend stores an account row with
-   `token_source="botcraft"` and `auth_profile="<cache key>"`.
-3. `error` / `cancelled` / expiry — shown in the dialog.
+### Approved app: browser Authorization Code + PKCE
 
-Starting a bot with such an account sends `{"auth":{"profile":"..."}}`; Botcraft
-refreshes its cache when it connects. The backend never stores that refresh
-token. Removing an account from the website leaves Botcraft's cache file alone.
-Linking is refused when the user is disabled or already at `max_accounts`.
-
-BotServer must advertise `botcraft-auth` in its `sync` message. If it does not,
-the website disables the button and says to restart BotServer with
-`--botcraft-auth`.
-
-### Microsoft website sign-in (device code, no Azure app)
-
-The optional "Sign in with Microsoft" button for **website accounts** uses the
-same public device code flow as Botcraft. It needs no Azure app registration,
-no client id, no secret and no redirect URI. It is off by default;
-`MICROSOFT_SIGNIN=true` shows the button.
+Set `MS_CLIENT_ID` to an app ID approved for your deployment (plus
+`MS_CLIENT_SECRET` only for a confidential client, `MS_TENANT` if needed, and
+`MS_REDIRECT_URI` when it differs from
+`PUBLIC_URL/api/auth/microsoft/callback`). `MICROSOFT_SIGNIN=true` shows the
+optional "Sign in with Microsoft" button; account linking uses the same app
+even when the button is hidden.
 
 1. `POST /api/auth/microsoft/start` with `{"mode":"login"}` or
-   `{"mode":"link"}` asks Microsoft for a device code and returns `flow_id`,
-   `verification_uri` and `user_code`. The device code itself stays on the
-   server.
-2. The website shows the link and code. The user opens
-   `https://www.microsoft.com/link` and enters the code.
-3. The website polls `GET /api/auth/microsoft/{flow_id}`. The backend polls
-   Microsoft at most once per code interval. Status is `pending`, then
-   `complete` or `error`. On completion in `login` mode the response sets the
-   session cookie; in `link` mode the Minecraft account is added to the signed-in
-   user under the same account limit as any other link.
-4. `DELETE /api/auth/microsoft/{flow_id}` cancels a pending sign-in.
+   `{"mode":"link"}` creates a one-time flow and returns `flow_id`,
+   `auth_mode:"pkce"` and `authorization_url`. The backend stores only the
+   SHA-256 hash of the OAuth state and of the browser binder value; the PKCE
+   verifier is encrypted (AES-256-GCM, bound to the flow id). It also sets an
+   HttpOnly `SameSite=Lax` `ms_oauth` cookie on `/api/auth/microsoft`.
+2. The browser goes to Microsoft. Microsoft redirects to
+   `GET /api/auth/microsoft/callback?code=...&state=...`. The callback checks
+   the state hash and the binder cookie, consumes the flow atomically (one
+   UPDATE from `pending` to `processing`), decrypts the verifier and exchanges
+   the code.
+3. In `login` mode the callback sets the `bs_session` cookie and redirects to
+   `FRONTEND_URL/?ms_flow=<flow_id>`; in `link` mode it records the account on
+   the signed-in user and keeps that session. The website clears the query,
+   polls `GET /api/auth/microsoft/{flow_id}` (read-only for PKCE) and shows the
+   result. A state, code or cookie replay never creates a second session.
+4. `DELETE /api/auth/microsoft/{flow_id}` cancels a pending sign-in. Pending
+   flows expire after `MS_FLOW_TTL_S` (default 600 seconds). Errors and
+   completions clear the encrypted flow secret.
 
 New website users created this way have no email, get `DEFAULT_PRESET` and are
 blocked if an admin disabled that Minecraft account's user. Login by email +
 password is unchanged.
+
+### Private legacy fallback: Botcraft public app + device code
+
+Botcraft's public app ID is not approved for your deployment. It is accepted
+only with the explicit `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` warning flag, which
+is meant for private self-hosting; startup logs a warning. Setting
+`MS_CLIENT_ID` to Botcraft's ID without the flag is a config error. This mode
+needs no redirect URI but is not phishing-resistant.
+
+1. `POST /api/auth/microsoft/start` returns `flow_id`, `auth_mode:"device"`,
+   `verification_uri` and `user_code`. The device code is encrypted at rest.
+2. The website shows the link and code. The user opens
+   `https://www.microsoft.com/link` and enters the code.
+3. `GET /api/auth/microsoft/{flow_id}` polls Microsoft at most once per code
+   interval, consumes the flow atomically, stores the account and (in `login`
+   mode) sets the session cookie in that poll response.
+
+### Accounts and tokens
+
+- Accounts store the encrypted MSA refresh token and short-lived Minecraft
+  token in SQLite (`token_source="pkce"` for an approved app, `"v1"` for the
+  legacy client, `"demo"` for simulated accounts). Refreshes use the client
+  that issued the token; concurrent refreshes for one account share one
+  request through a per-account lock. SQLite updates are single transactions.
+- Old accounts linked through BotServer's Botcraft cache (`token_source`
+  `"botcraft"`) are flagged `reauth_required` by the schema migration and must
+  be linked again. BotServer no longer reads or writes
+  `botcraft_cached_credentials.json`; it receives only short-lived Minecraft
+  tokens in `bot.start`.
+- Linking is refused when the user is disabled or already at `max_accounts`;
+  an existing Minecraft account already linked to the same user is re-linked
+  and gets the new token source.
 
 ## API
 
@@ -197,7 +229,7 @@ must come from an allowed origin. API responses send `Cache-Control: no-store`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | status, BotServer, demo/registration/Microsoft/setup flags, presets |
+| GET | `/health` | status, BotServer, demo/registration/Microsoft/setup flags, presets (`microsoft_auth`, `microsoft_auth_mode`, `microsoft_legacy`, `microsoft_signin`) |
 | POST | `/auth/setup` | first admin only: `{email,password,display_name?,setup_token}` → session |
 | POST | `/auth/register` | only when registration is enabled: `{email,password,display_name?}` → session |
 | POST | `/auth/login` | `{email,password}` → session |
@@ -205,15 +237,13 @@ must come from an allowed origin. API responses send `Cache-Control: no-store`.
 | POST | `/auth/password` | `{current_password,new_password}` → rotate password + session |
 | GET | `/auth/invites/{token}` | inspect an invite or reset link (`purpose`, email, expiry) |
 | POST | `/auth/invites/{token}` | `{password}` → accept link, set password, session |
-| POST | `/auth/microsoft/start` | `{mode:"login"\|"link"}` → `{flow_id, verification_uri, user_code}` |
-| GET | `/auth/microsoft/{flow_id}` | poll a device sign-in (`pending`\|`complete`\|`error`) |
-| DELETE | `/auth/microsoft/{flow_id}` | cancel a pending device sign-in |
+| POST | `/auth/microsoft/start` | `{mode:"login"\|"link"}` → `{flow_id, auth_mode, authorization_url, ...}`; PKCE also sets the `ms_oauth` binder cookie |
+| GET | `/auth/microsoft/callback` | Microsoft redirect target for PKCE: validates state + binder, consumes the flow, sets session (login only) and redirects to `/?ms_flow=` or `/?ms_auth_error=invalid` |
+| GET | `/auth/microsoft/{flow_id}` | poll flow status (`pending`\|`complete`\|`error`); legacy device flow may complete here |
+| DELETE | `/auth/microsoft/{flow_id}` | cancel a pending sign-in |
 | POST | `/auth/demo` | demo only: `{username,preset?,is_admin?}` local sign-in |
 | GET | `/me` | user, plan/limits, usage (accounts, bots, smart_bots), accounts |
 | GET | `/accounts` | linked accounts |
-| POST | `/accounts/botcraft/start` | begin Botcraft device sign-in |
-| GET | `/accounts/botcraft/{login_id}` | poll code/status/account |
-| DELETE | `/accounts/botcraft/{login_id}` | cancel a pending sign-in |
 | POST | `/accounts/demo` | demo only: simulated account |
 | DELETE | `/accounts/{id}` | unlink (refused while a bot uses it) |
 | GET | `/bots` | running bots with live state |
@@ -268,14 +298,21 @@ curl -b cookies.txt -H "Content-Type: application/json" -H "Origin: http://127.0
 - **Transport**: `ws://` is only accepted on loopback; anything else requires
   `wss://` with a verified certificate (optionally mutual TLS). The manager
   token travels in `X-Auth-Token`, not the URL.
-- **CSRF**: writes are checked against an Origin allowlist; device sign-in
-  flows live server-side and their ids are unguessable.
-- **Tokens at rest**: AES-256-GCM with `TOKEN_ENCRYPTION_KEY`, bound to the
-  account id. Botcraft-managed accounts store no refresh token here at all.
+- **CSRF**: writes are checked against an Origin allowlist. Sign-in flows live
+  server-side and their ids are unguessable. The PKCE callback requires the
+  HttpOnly `SameSite=Lax` `ms_oauth` binder cookie set by the same browser that
+  started the flow, and OAuth state is matched by SHA-256 hash.
+- **Tokens and sign-in secrets at rest**: AES-256-GCM with
+  `TOKEN_ENCRYPTION_KEY`, bound to the account id for tokens and to the flow
+  id for PKCE verifiers or legacy device codes. Passwords scrypt; session,
+  invite, reset and OAuth state/binder values stored only as SHA-256 hashes.
+  Flow secrets are cleared on completion or error.
 - **No secrets in responses or audit**: the API never returns refresh or
   Minecraft tokens, and the audit log stores no passwords or link tokens.
+  OAuth codes, verifiers and device codes are never logged.
 - **Rate limits** on registration, login, setup, invite acceptance, password
-  changes, Microsoft starts and Botcraft starts.
+  changes and Microsoft starts; legacy device polls are throttled to the code
+  interval.
 - HTTP security headers, HSTS when `PUBLIC_URL` is HTTPS, CORS restricted to
   `FRONTEND_URL` / `ALLOWED_ORIGINS`, `Cache-Control: no-store` on `/api/*`.
 
@@ -293,7 +330,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout ca.key -out ca.pem \
 Run BotServer:
 
 ```bash
-BotServer.exe --port 8765 --token <token> --botcraft-auth \
+BotServer.exe --port 8765 --token <token> \
   --tls-cert certs/server.pem --tls-key certs/server.key \
   --tls-client-ca certs/ca.pem          # omit for server-auth-only TLS
 ```
@@ -342,32 +379,41 @@ python -m pytest tests -q
 For the Windows walkthrough (pytest, demo, smoke test, standalone BotServer,
 live mode) see [`TESTING.md`](TESTING.md) and [`test.env`](test.env).
 
-Tests use temporary SQLite files, a fake Microsoft client, a fake BotServer and
-the demo BotServer, so they run offline. They cover first-admin setup, invites,
-resets, disabling, session revocation, the last-admin guard, audit log
-redaction, preset and custom quota enforcement, restore limits, bot kinds and
-legacy aliases, capability/version reporting, cancel and schema migration.
+Tests use temporary SQLite files, a fake Microsoft client (with PKCE verifier
+checking), a fake BotServer and the demo BotServer, so they run offline. They
+cover first-admin setup, invites, resets, disabling, session revocation, the
+last-admin guard, audit log redaction, preset and custom quota enforcement,
+restore limits, bot kinds and legacy aliases, capability/version reporting,
+cancel, schema migration, PKCE state/binder/replay/expiry security, legacy
+device fallback, token refresh sources, concurrent refresh locking and
+Microsoft HTTP request shapes.
 
 ## Schema upgrade
 
-The database is at schema version 5. Opening an older file upgrades it in
-place. Version 4 files get `bots.mc_version` and have `AFK`/`ACTIVE` bot kinds
-rewritten to `CONNECTION`/`SMART`. Version 1–3 files also get the earlier
-account and quota schema: `users.status`, `users.quota_preset`,
-`users.max_accounts`, `users.max_bots`, `users.max_smart_bots`, the
-`user_tokens` table and the `audit_log` table. Old fixed tiers map to presets:
-tier 2 users and admins become Full (20/10/10), other users become Starter
-(3/3/0). The legacy `tier` column stays in upgraded files but is no longer
-read. Existing sessions stay valid for active users. Version 1 files still get
-the older email/password columns, `accounts.auth_profile`,
-`bots.low_health_disconnect` and `auth_flows`. Version 2 files drop the old
-Azure OAuth state table (`oauth_states`) and add the `ms_flows` device-code
-table.
+The database is at schema version 6. Opening an older file upgrades it in
+place. Version 5 files get PKCE columns on `ms_flows` (`auth_mode`, hashed
+`state_hash` and `binder_hash`, encrypted `flow_secret`, `redirect_uri`), a
+unique partial index on `state_hash`, and lose the old `auth_flows` table and
+plaintext device-code rows. Accounts with `token_source="botcraft"` are marked
+`reauth_required` with a re-link reason. Version 4 files get `bots.mc_version`
+and have `AFK`/`ACTIVE` bot kinds rewritten to `CONNECTION`/`SMART`. Version
+1–3 files also get the earlier account and quota schema: `users.status`,
+`users.quota_preset`, `users.max_accounts`, `users.max_bots`,
+`users.max_smart_bots`, the `user_tokens` table and the `audit_log` table. Old
+fixed tiers map to presets: tier 2 users and admins become Full (20/10/10),
+other users become Starter (3/3/0). The legacy `tier` column stays in upgraded
+files but is no longer read. Existing sessions stay valid for active users.
+Version 1 files still get the older email/password columns,
+`accounts.auth_profile` and `bots.low_health_disconnect`. Version 2 files drop
+the old Azure OAuth state table (`oauth_states`) and add the `ms_flows` table.
 
 ## Limits / next steps
 
 - One backend process only: rate limiting and per-account locks are in memory.
   A second instance needs a shared store and a single BotServer client.
+- BotServer holds no refresh tokens and no Botcraft cache. WebBackend is the
+  only token store; step 6 workers should keep it that way and receive tokens
+  per bot start.
 - SQLite is deliberate for the first version; the queries are plain SQL and move
   to Postgres by replacing `backend/db.py`.
 - BotServer treats every manager as equal; the backend is the only intended

@@ -79,11 +79,9 @@ namespace botserver
         }
     } // namespace
 
-    BotRegistry::BotRegistry(EventBus& bus, const int default_reconnect_delay_s,
-        const bool botcraft_auth) :
+    BotRegistry::BotRegistry(EventBus& bus, const int default_reconnect_delay_s) :
         bus_(bus),
-        default_reconnect_delay_s_(std::max(1, default_reconnect_delay_s)),
-        auth_(bus, botcraft_auth)
+        default_reconnect_delay_s_(std::max(1, default_reconnect_delay_s))
     {
     }
 
@@ -103,16 +101,11 @@ namespace botserver
             }
         }
 
-        nlohmann::json features = nlohmann::json::array();
-        features.push_back("low-health-disconnect");
-        if (auth_.Enabled())
-        {
-            features.push_back("botcraft-auth");
-        }
+        const nlohmann::json features = nlohmann::json::array({ "low-health-disconnect" });
 
         const nlohmann::json message = {
             { "type", "sync" },
-            { "protocol_version", 3 },
+            { "protocol_version", 4 },
             { "mc_version", McVersion() },
             { "features", std::move(features) },
             { "capabilities", {
@@ -144,14 +137,9 @@ namespace botserver
         }
 
         const std::string type = message.value("type", "");
-
-        if (type == "auth.start")
+        if (type != "bot.start" && type != "bot.command" && type != "bot.stop")
         {
-            return auth_.HandleStart(message);
-        }
-        if (type == "auth.cancel")
-        {
-            return auth_.HandleCancel(message);
+            return fail("unknown type '" + type + "'");
         }
 
         const std::string bot_id = message.value("bot_id", "");
@@ -203,12 +191,11 @@ namespace botserver
             }
             const auto& auth = data["auth"];
             const bool has_offline = auth.contains("offline");
-            const bool has_profile = auth.contains("profile");
             const bool has_token = auth.contains("token");
 
-            if (static_cast<int>(has_offline) + static_cast<int>(has_profile) + static_cast<int>(has_token) != 1)
+            if (static_cast<int>(has_offline) + static_cast<int>(has_token) != 1)
             {
-                return fail("data.auth needs exactly one of offline, profile or token");
+                return fail("data.auth needs exactly one of offline or token");
             }
 
             if (has_offline)
@@ -219,13 +206,6 @@ namespace botserver
                 {
                     return fail("offline needs a username");
                 }
-            }
-            else if (has_profile)
-            {
-                // An empty profile name is valid: it is Botcraft's default
-                // cache key ("botcraft_cached_credentials.json" -> "").
-                config.auth_kind = AuthKind::MicrosoftProfile;
-                config.auth_value = auth.value("profile", "");
             }
             else
             {
@@ -349,8 +329,6 @@ namespace botserver
 
     void BotRegistry::StopAll()
     {
-        auth_.StopAll();
-
         std::vector<std::shared_ptr<BotInstance>> bots;
         {
             std::lock_guard<std::mutex> lock(mutex_);

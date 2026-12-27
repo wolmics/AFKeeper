@@ -24,6 +24,7 @@ from conftest import (
     SETUP_TOKEN,
     USER_PASSWORD,
     accept_link,
+    complete_microsoft,
     create_invited,
     login,
     session_token,
@@ -133,6 +134,8 @@ def test_registration_is_opt_in_and_never_grants_admin(
         auth_start_rate_limit=10_000,
         supervisor_interval_s=3600,
         microsoft_signin=True,
+        ms_client_id="test-client-id",
+        ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
         admin_emails=(ADMIN_EMAIL, "second@example.com"),
         admin_setup_token=SETUP_TOKEN,
     )
@@ -478,9 +481,9 @@ def test_disable_enable_and_session_rules(client, app, fake_botserver):
     player_token = session_token(client)
 
     flow = start_microsoft(client, "link", "code-bob")
-    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
-    assert done.json()["status"] == "complete", done.text
-    account_id = done.json()["account_id"]
+    done = complete_microsoft(client, flow, "code-bob")
+    assert done["status"] == "complete", done
+    account_id = done["account_id"]
     bot = client.post(
         "/api/bots",
         json={"account_id": account_id, "host": "mc.example.com", "kind": "CONNECTION"},
@@ -674,10 +677,9 @@ def test_disabled_microsoft_user_cannot_sign_in_again(client, app):
     logout(client)
 
     flow = start_microsoft(client, "login", "code-alice")
-    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
-    assert done.status_code == 200, done.text
-    assert done.json()["status"] == "error"
-    assert "disabled" in done.json()["error"].lower()
+    done = complete_microsoft(client, flow, "code-alice")
+    assert done["status"] == "error", done
+    assert "disabled" in done["error"].lower()
     assert client.get("/api/me").status_code == 401
 
     sign_in(client)
@@ -699,8 +701,8 @@ def test_microsoft_link_respects_max_accounts(client):
     logout(client)
     accept_link(client, created["url"])
     flow = start_microsoft(client, "link", "code-alice")
-    done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
-    assert done.json()["status"] == "complete", done.text
+    done = complete_microsoft(client, flow, "code-alice")
+    assert done["status"] == "complete", done
     assert len(client.get("/api/me").json()["accounts"]) == 1
 
     client.app.state.microsoft.identity = "code-bob"

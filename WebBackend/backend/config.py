@@ -8,11 +8,17 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import plans
+
+# Botcraft's public client id; the same value Minecraft's launcher uses. It is
+# only accepted for the legacy private device-code fallback behind an explicit
+# warning flag.
+BOTCRAFT_CLIENT_ID = "a0ad834d-e78a-4881-87f6-390aa0f4b283"
 
 
 class ConfigError(RuntimeError):
@@ -77,6 +83,14 @@ class Config:
     encryption_key: bytes = b""
     # Microsoft website sign-in is opt-in. Local email + password is the default.
     microsoft_signin: bool = False
+    # Approved Microsoft app for browser Authorization Code + PKCE sign-in.
+    ms_client_id: str = ""
+    ms_client_secret: str = ""
+    ms_tenant: str = "consumers"
+    ms_redirect_uri: str = ""
+    # Private self-hosting only: allow Botcraft's public app with device code.
+    ms_allow_botcraft_client_id: bool = False
+    ms_flow_ttl_s: int = 600
 
     # Reverse proxy addresses trusted for X-Forwarded-For / -Proto (uvicorn).
     forwarded_allow_ips: str = "127.0.0.1"
@@ -102,9 +116,6 @@ class Config:
     admin_emails: tuple[str, ...] = field(default_factory=tuple)
     admin_setup_token: str = ""
 
-    botcraft_auth: bool = True
-    botcraft_login_ttl_s: int = 900
-
     serve_web: bool = True
     demo_mode: bool = False
     tls_certfile: str | None = None
@@ -114,8 +125,23 @@ class Config:
     allowed_origins: tuple[str, ...] = field(default_factory=tuple)
 
     @property
+    def auth_mode(self) -> str | None:
+        """Return 'pkce', 'device' or None for the configured Microsoft app."""
+        if self.ms_client_id == BOTCRAFT_CLIENT_ID:
+            return "device" if self.ms_allow_botcraft_client_id else None
+        if self.ms_client_id:
+            return "pkce"
+        return "device" if self.ms_allow_botcraft_client_id else None
+
+    @property
+    def ms_redirect(self) -> str:
+        if self.ms_redirect_uri:
+            return self.ms_redirect_uri
+        return self.public_url.rstrip("/") + "/api/auth/microsoft/callback"
+
+    @property
     def microsoft_configured(self) -> bool:
-        return self.microsoft_signin
+        return self.auth_mode is not None
 
     def origin_list(self) -> list[str]:
         origins = list(self.allowed_origins) or list(_split(self.frontend_url))
@@ -169,6 +195,12 @@ def load_config() -> Config:
         db_path=db_path,
         encryption_key=parse_encryption_key(raw_key),
         microsoft_signin=_bool("MICROSOFT_SIGNIN", False),
+        ms_client_id=os.environ.get("MS_CLIENT_ID", "").strip(),
+        ms_client_secret=os.environ.get("MS_CLIENT_SECRET", "").strip(),
+        ms_tenant=os.environ.get("MS_TENANT", "consumers").strip() or "consumers",
+        ms_redirect_uri=os.environ.get("MS_REDIRECT_URI", "").strip(),
+        ms_allow_botcraft_client_id=_bool("MS_ALLOW_BOTCRAFT_CLIENT_ID", False),
+        ms_flow_ttl_s=_int("MS_FLOW_TTL_S", 600),
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1").strip()
         or "127.0.0.1",
         botserver_url=botserver_url,
@@ -193,8 +225,6 @@ def load_config() -> Config:
             if part.strip()
         ),
         admin_setup_token=os.environ.get("ADMIN_SETUP_TOKEN", "").strip(),
-        botcraft_auth=_bool("BOTCRAFT_AUTH", True),
-        botcraft_login_ttl_s=_int("BOTCRAFT_LOGIN_TTL_S", 900),
         serve_web=serve_web,
         demo_mode=demo_mode,
         tls_certfile=os.environ.get("TLS_CERTFILE") or None,
@@ -269,3 +299,32 @@ def validate(config: Config) -> None:
         )
     if config.cookie_secure is False and config.public_url.startswith("https://"):
         raise ConfigError("PUBLIC_URL is https but COOKIE_SECURE is false.")
+
+    if config.ms_client_id == BOTCRAFT_CLIENT_ID and not config.ms_allow_botcraft_client_id:
+        raise ConfigError(
+            "MS_CLIENT_ID is Botcraft's public app ID. Use an app ID approved for your "
+            "deployment, or for private self-hosting set "
+            "MS_ALLOW_BOTCRAFT_CLIENT_ID=true to accept the legacy Botcraft app and "
+            "device-code sign-in."
+        )
+    if config.microsoft_signin and not config.microsoft_configured:
+        raise ConfigError(
+            "MICROSOFT_SIGNIN=true needs MS_CLIENT_ID for an approved Microsoft app "
+            "(or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for the private legacy fallback)."
+        )
+    if config.ms_client_secret and not config.ms_client_id:
+        raise ConfigError("MS_CLIENT_SECRET needs MS_CLIENT_ID")
+    if not 60 <= config.ms_flow_ttl_s <= 3600:
+        raise ConfigError("MS_FLOW_TTL_S must be between 60 and 3600")
+    if not re.fullmatch(r"[A-Za-z0-9.-]{2,253}", config.ms_tenant):
+        raise ConfigError(
+            "MS_TENANT must be 'consumers', 'organizations', 'common' or a tenant id/domain"
+        )
+    if config.auth_mode == "pkce":
+        redirect = urlparse(config.ms_redirect)
+        if redirect.scheme not in {"http", "https"} or not redirect.netloc or redirect.fragment:
+            raise ConfigError(
+                "MS_REDIRECT_URI must be an absolute http:// or https:// URL without a fragment"
+            )
+        if config.env == "production" and redirect.scheme != "https":
+            raise ConfigError("MS_REDIRECT_URI must use https:// with APP_ENV=production")
