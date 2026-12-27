@@ -7,6 +7,7 @@
 
 #include <botcraft/AI/SimpleBehaviourClient.hpp>
 #include <botcraft/AI/Tasks/PathfindingTask.hpp>
+#include <botcraft/Game/ConnectionClient.hpp>
 #include <botcraft/Game/Entities/EntityManager.hpp>
 #include <botcraft/Game/Entities/LocalPlayer.hpp>
 #include <botcraft/Game/Entities/entities/Entity.hpp>
@@ -15,17 +16,23 @@
 #include <botcraft/Network/NetworkManager.hpp>
 #include <botcraft/Utilities/Logger.hpp>
 
+#include <protocolCraft/Packets/Configuration/Clientbound/ClientboundDisconnectPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundDisconnectPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerChatPacket.hpp>
+#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoPacket.hpp>
+#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoRemovePacket.hpp>
+#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoUpdatePacket.hpp>
+#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerPositionPacket.hpp>
+#include <protocolCraft/Packets/Game/Clientbound/ClientboundSetHealthPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundSystemChatPacket.hpp>
 #include <protocolCraft/Packets/Login/Clientbound/ClientboundLoginDisconnectPacket.hpp>
-#if PROTOCOL_VERSION > 763 /* > 1.20.1 */
-#include <protocolCraft/Packets/Configuration/Clientbound/ClientboundDisconnectPacket.hpp>
-#endif
+#include <protocolCraft/Packets/Game/Serverbound/ServerboundAcceptTeleportationPacket.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <utility>
@@ -50,126 +57,430 @@ namespace botserver
             const std::string text = chat.GetText();
             return text.empty() ? chat.Serialize().Dump() : text;
         }
+
+        /// Packet hooks shared by the light connection client and the full
+        /// Smart client. TClient is Botcraft::ConnectionClient (no world, no
+        /// physics, no behaviour tree) or Botcraft::SimpleBehaviourClient.
+        /// (Named TClient, not Base: Botcraft's GenericHandler has a private
+        /// Base typedef that MSVC then picks up in qualified lookups.)
+        template <typename TClient>
+        class BotClientBase : public TClient, public BotClientOps
+        {
+        public:
+            BotClientBase(std::string bot_id, EventBus& bus) :
+                TClient(),
+                bot_id_(std::move(bot_id)),
+                bus_(bus)
+            {
+            }
+
+            ~BotClientBase() override = default;
+
+            void Connect(const std::string& address, const AuthKind auth_kind,
+                const std::string& auth_value) override
+            {
+                switch (auth_kind)
+                {
+                case AuthKind::Offline:
+                    TClient::Connect(address, auth_value);
+                    break;
+                case AuthKind::MicrosoftProfile:
+                    TClient::ConnectMicrosoft(address, auth_value);
+                    break;
+                case AuthKind::MinecraftToken:
+                    TClient::ConnectMinecraftToken(address, auth_value);
+                    break;
+                }
+            }
+
+            void Disconnect() override
+            {
+                TClient::Disconnect();
+            }
+
+            bool IsInPlay() const override
+            {
+                const auto network_manager = TClient::GetNetworkManager();
+                return network_manager &&
+                    network_manager->GetConnectionState() == ProtocolCraft::ConnectionState::Play;
+            }
+
+            bool ShouldBeClosed() const override
+            {
+                return TClient::GetShouldBeClosed();
+            }
+
+            std::string KickReason() const override
+            {
+                std::lock_guard<std::mutex> lock(reason_mutex_);
+                return kick_reason_;
+            }
+
+            std::string Name() const override
+            {
+                const auto network_manager = TClient::GetNetworkManager();
+                return network_manager ? network_manager->GetMyName() : std::string();
+            }
+
+            bool Health(float& health) const override
+            {
+                std::lock_guard<std::mutex> lock(health_mutex_);
+                if (!has_health_)
+                {
+                    return false;
+                }
+                health = health_;
+                return true;
+            }
+
+            bool Position(double& x, double& y, double& z) const override
+            {
+                std::lock_guard<std::mutex> lock(position_mutex_);
+                if (!has_position_)
+                {
+                    return false;
+                }
+                x = x_;
+                y = y_;
+                z = z_;
+                return true;
+            }
+
+            void SendChatMessage(const std::string& message) override
+            {
+                TClient::SendChatMessage(message);
+            }
+
+        protected:
+            // No `using TClient::Handle;` here: MSVC rejects it for handlers
+            // that inherit their overload set through ProtocolCraft's
+            // GenericHandler. Virtual dispatch through ProtocolCraft::Handler
+            // still reaches the base overrides; packets handled by the base
+            // are delegated explicitly below.
+            void Handle(ProtocolCraft::ClientboundPlayerChatPacket& packet) override
+            {
+                std::string sender;
+                {
+                    std::lock_guard<std::mutex> lock(names_mutex_);
+                    const auto it = player_names_.find(packet.GetSender());
+                    if (it != player_names_.end())
+                    {
+                        sender = it->second;
+                    }
+                }
+                if (sender.empty())
+                {
+                    sender = "?";
+                }
+
+                Emit("event.chat", {
+                    { "sender", sender },
+                    { "message", packet.GetBody().GetContent() }
+                });
+            }
+
+            void Handle(ProtocolCraft::ClientboundSystemChatPacket& packet) override
+            {
+                const std::string message = packet.GetContent().GetText();
+                if (message.empty())
+                {
+                    return;
+                }
+
+                Emit("event.chat", {
+                    { "sender", "" },
+                    { "message", message },
+                    { "system", true }
+                });
+            }
+
+#if PROTOCOL_VERSION < 761 /* < 1.19.3 */
+            void Handle(ProtocolCraft::ClientboundPlayerInfoPacket& packet) override
+            {
+                std::lock_guard<std::mutex> lock(names_mutex_);
+                if (packet.GetAction() == ProtocolCraft::PlayerInfoAction::RemovePlayer)
+                {
+                    for (const auto& [uuid, info] : packet.GetEntries())
+                    {
+                        player_names_.erase(uuid);
+                    }
+                }
+                else if (packet.GetAction() == ProtocolCraft::PlayerInfoAction::AddPlayer)
+                {
+                    for (const auto& [uuid, info] : packet.GetEntries())
+                    {
+                        if (info.GetDisplayName().has_value())
+                        {
+                            player_names_[uuid] = info.GetDisplayName().value().GetText();
+                        }
+                        else
+                        {
+                            player_names_[uuid] = info.GetName();
+                        }
+                    }
+                }
+                else if (packet.GetAction() == ProtocolCraft::PlayerInfoAction::UpdateDisplayName)
+                {
+                    for (const auto& [uuid, info] : packet.GetEntries())
+                    {
+                        if (info.GetDisplayName().has_value())
+                        {
+                            player_names_[uuid] = info.GetDisplayName().value().GetText();
+                        }
+                    }
+                }
+            }
+#else
+            void Handle(ProtocolCraft::ClientboundPlayerInfoRemovePacket& packet) override
+            {
+                std::lock_guard<std::mutex> lock(names_mutex_);
+                for (const auto& uuid : packet.GetProfileIds())
+                {
+                    player_names_.erase(uuid);
+                }
+            }
+
+            void Handle(ProtocolCraft::ClientboundPlayerInfoUpdatePacket& packet) override
+            {
+                std::lock_guard<std::mutex> lock(names_mutex_);
+                for (const auto& action : packet.GetActions())
+                {
+                    if (action == ProtocolCraft::PlayerInfoUpdateAction::AddPlayer)
+                    {
+                        for (const auto& [uuid, info] : packet.GetEntries())
+                        {
+                            player_names_[uuid] = info.game_profile.GetName();
+                        }
+                    }
+                    else if (action == ProtocolCraft::PlayerInfoUpdateAction::UpdateDisplayName)
+                    {
+                        for (const auto& [uuid, info] : packet.GetEntries())
+                        {
+                            if (info.display_name.has_value())
+                            {
+                                player_names_[uuid] = info.display_name.value().GetText();
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+
+            void Handle(ProtocolCraft::ClientboundSetHealthPacket& packet) override
+            {
+                bool should_respawn = false;
+                {
+                    std::lock_guard<std::mutex> lock(health_mutex_);
+                    health_ = packet.GetHealth();
+                    has_health_ = true;
+                    if (health_ <= 0.0f)
+                    {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!respawn_asked_ || now - last_respawn_ > std::chrono::seconds(1))
+                        {
+                            last_respawn_ = now;
+                            respawn_asked_ = true;
+                            should_respawn = true;
+                        }
+                    }
+                    else
+                    {
+                        respawn_asked_ = false;
+                    }
+                }
+
+                // Both client kinds respawn on death. Botcraft's own
+                // auto-respawn stays off so this happens exactly once.
+                if (should_respawn)
+                {
+                    this->Respawn();
+                }
+            }
+
+            void Handle(ProtocolCraft::ClientboundPlayerPositionPacket& packet) override
+            {
+                ConfirmTeleport(packet);
+
+                std::lock_guard<std::mutex> lock(position_mutex_);
+#if PROTOCOL_VERSION > 767 /* > 1.21.1 */
+                const auto& change = packet.GetChange();
+                const auto& position = change.GetPosition();
+                const int relatives = packet.GetRelatives();
+                x_ = ((relatives & 1) && has_position_) ? x_ + position[0] : position[0];
+                y_ = ((relatives & 2) && has_position_) ? y_ + position[1] : position[1];
+                z_ = ((relatives & 4) && has_position_) ? z_ + position[2] : position[2];
+#else
+                x_ = packet.GetX();
+                y_ = packet.GetY();
+                z_ = packet.GetZ();
+#endif
+                has_position_ = true;
+            }
+
+            /// ManagersClient leaves the teleport confirmation to its
+            /// PhysicsManager; the light client confirms it itself.
+            virtual void ConfirmTeleport(ProtocolCraft::ClientboundPlayerPositionPacket& packet)
+            {
+            }
+
+            void Handle(ProtocolCraft::ClientboundDisconnectPacket& packet) override
+            {
+                SetKickReason(ChatText(packet.GetReason()));
+                // Same effect as ConnectionClient's handler; calling it through
+                // the template base hits an MSVC lookup bug in GenericHandler.
+                this->SetShouldBeClosed(true);
+            }
+
+            void Handle(ProtocolCraft::ClientboundLoginDisconnectPacket& packet) override
+            {
+#if PROTOCOL_VERSION < 765 /* < 1.20.3 */
+                SetKickReason(ChatText(packet.GetReason()));
+#else
+                SetKickReason(packet.GetReason());
+#endif
+                this->SetShouldBeClosed(true);
+            }
+
+#if PROTOCOL_VERSION > 763 /* > 1.20.1 */
+            void Handle(ProtocolCraft::ClientboundDisconnectConfigurationPacket& packet) override
+            {
+                SetKickReason(ChatText(packet.GetReason()));
+                this->SetShouldBeClosed(true);
+            }
+#endif
+
+        private:
+            void SetKickReason(const std::string& reason)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(reason_mutex_);
+                    kick_reason_ = reason;
+                }
+
+                Emit("event.kicked", { { "reason", reason } });
+            }
+
+            void Emit(const std::string& type, nlohmann::json data)
+            {
+                const nlohmann::json event = {
+                    { "type", type },
+                    { "bot_id", bot_id_ },
+                    { "data", std::move(data) }
+                };
+                bus_.Push(event.dump());
+            }
+
+            const std::string bot_id_;
+            EventBus& bus_;
+
+            mutable std::mutex reason_mutex_;
+            std::string kick_reason_;
+
+            mutable std::mutex health_mutex_;
+            float health_ = 0.0f;
+            bool has_health_ = false;
+            bool respawn_asked_ = false;
+            std::chrono::steady_clock::time_point last_respawn_{};
+
+            mutable std::mutex position_mutex_;
+            double x_ = 0.0;
+            double y_ = 0.0;
+            double z_ = 0.0;
+            bool has_position_ = false;
+
+            std::mutex names_mutex_;
+            std::map<ProtocolCraft::UUID, std::string> player_names_;
+        };
     } // namespace
 
-    /// Botcraft client with the packet hooks we care about. Everything it
-    /// knows is pushed to the EventBus; the network thread never touches the
-    /// bot's queue or snapshot.
-    class BotClient : public Botcraft::SimpleBehaviourClient
+    std::string McVersion()
+    {
+#ifdef BOTCRAFT_MC_VERSION
+        return BOTCRAFT_MC_VERSION;
+#else
+        return "unknown";
+#endif
+    }
+
+    std::vector<std::string> CapabilitiesForKind(const std::string& kind)
+    {
+        if (kind == "SMART")
+        {
+            return {
+                "auto-respawn", "cancel", "chat-read", "chat-send", "commands",
+                "follow", "goto", "low-health-disconnect", "reconnect", "say", "unfollow"
+            };
+        }
+        return { "auto-respawn", "chat-read", "low-health-disconnect", "reconnect" };
+    }
+
+    /// Light client: keeps the connection alive and reads chat. It has no
+    /// world, entity, inventory or physics managers and no behaviour tree.
+    class ConnectionBotClient : public BotClientBase<Botcraft::ConnectionClient>
     {
     public:
-        BotClient(std::string bot_id, EventBus& bus) :
-            Botcraft::SimpleBehaviourClient(),
-            bot_id_(std::move(bot_id)),
-            bus_(bus)
+        ConnectionBotClient(std::string bot_id, EventBus& bus) :
+            BotClientBase<Botcraft::ConnectionClient>(std::move(bot_id), bus)
         {
-        }
-
-        bool IsInPlay() const
-        {
-            const auto network_manager = GetNetworkManager();
-            return network_manager &&
-                network_manager->GetConnectionState() == ProtocolCraft::ConnectionState::Play;
-        }
-
-        std::string GetKickReason() const
-        {
-            std::lock_guard<std::mutex> lock(reason_mutex_);
-            return kick_reason_;
         }
 
     protected:
-        using Botcraft::SimpleBehaviourClient::Handle;
-
-        void Handle(ProtocolCraft::ClientboundPlayerChatPacket& packet) override
+        void ConfirmTeleport(ProtocolCraft::ClientboundPlayerPositionPacket& packet) override
         {
-            Botcraft::SimpleBehaviourClient::Handle(packet);
-
-            std::string sender = GetPlayerName(packet.GetSender());
-            if (sender.empty())
+            if (const auto network_manager = GetNetworkManager())
             {
-                sender = "?";
+                auto confirm = std::make_shared<ProtocolCraft::ServerboundAcceptTeleportationPacket>();
+                confirm->SetId_(packet.GetId_());
+                network_manager->Send(confirm);
             }
+        }
+    };
 
-            Emit("event.chat", {
-                { "sender", sender },
-                { "message", packet.GetBody().GetContent() }
-            });
+    /// Full client: Botcraft's behaviour client with pathfinding and the
+    /// command queue.
+    class SmartBotClient : public BotClientBase<Botcraft::SimpleBehaviourClient>
+    {
+    public:
+        SmartBotClient(std::string bot_id, EventBus& bus,
+            std::atomic<bool>* cancel_flag) :
+            BotClientBase<Botcraft::SimpleBehaviourClient>(std::move(bot_id), bus),
+            cancel_flag_(cancel_flag)
+        {
         }
 
-        void Handle(ProtocolCraft::ClientboundSystemChatPacket& packet) override
+        bool Position(double& x, double& y, double& z) const override
         {
-            Botcraft::SimpleBehaviourClient::Handle(packet);
-
-            const std::string message = packet.GetContent().GetText();
-            if (message.empty())
+            if (const auto local_player = GetLocalPlayer())
             {
-                return;
+                const auto position = local_player->GetPosition();
+                x = position.x;
+                y = position.y;
+                z = position.z;
+                return true;
             }
-
-            Emit("event.chat", {
-                { "sender", "" },
-                { "message", message },
-                { "system", true }
-            });
+            return BotClientBase<Botcraft::SimpleBehaviourClient>::Position(x, y, z);
         }
 
-        void Handle(ProtocolCraft::ClientboundDisconnectPacket& packet) override
+        /// Called by Botcraft's movement loops while a SyncAction runs. A
+        /// pending cancel swaps the behaviour tree to null; the running task
+        /// then throws SwapTree and SyncAction returns within one tick.
+        void Yield() override
         {
-            SetKickReason(ChatText(packet.GetReason()));
-            Botcraft::SimpleBehaviourClient::Handle(packet);
+            if (cancel_flag_ != nullptr && cancel_flag_->exchange(false))
+            {
+                SetBehaviourTree(nullptr);
+            }
+            Botcraft::SimpleBehaviourClient::Yield();
         }
-
-        void Handle(ProtocolCraft::ClientboundLoginDisconnectPacket& packet) override
-        {
-#if PROTOCOL_VERSION < 765 /* < 1.20.3 */
-            SetKickReason(ChatText(packet.GetReason()));
-#else
-            SetKickReason(packet.GetReason());
-#endif
-            Botcraft::SimpleBehaviourClient::Handle(packet);
-        }
-
-#if PROTOCOL_VERSION > 763 /* > 1.20.1 */
-        void Handle(ProtocolCraft::ClientboundDisconnectConfigurationPacket& packet) override
-        {
-            SetKickReason(ChatText(packet.GetReason()));
-            Botcraft::SimpleBehaviourClient::Handle(packet);
-        }
-#endif
 
     private:
-        void SetKickReason(const std::string& reason)
-        {
-            {
-                std::lock_guard<std::mutex> lock(reason_mutex_);
-                kick_reason_ = reason;
-            }
-
-            Emit("event.kicked", { { "reason", reason } });
-        }
-
-        void Emit(const std::string& type, nlohmann::json data)
-        {
-            const nlohmann::json event = {
-                { "type", type },
-                { "bot_id", bot_id_ },
-                { "data", std::move(data) }
-            };
-            bus_.Push(event.dump());
-        }
-
-        const std::string bot_id_;
-        EventBus& bus_;
-
-        mutable std::mutex reason_mutex_;
-        std::string kick_reason_;
+        std::atomic<bool>* cancel_flag_;
     };
 
     BotInstance::BotInstance(BotConfig config, EventBus& bus) :
         config_(std::move(config)),
         bus_(bus),
-        active_(config_.kind == "ACTIVE")
+        active_(config_.kind == "SMART")
     {
     }
 
@@ -186,6 +497,7 @@ namespace botserver
     void BotInstance::Stop()
     {
         stop_ = true;
+        cancel_requested_ = true;
         commands_condition_.notify_all();
 
         if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
@@ -196,6 +508,20 @@ namespace botserver
 
     void BotInstance::Enqueue(BotCommand command)
     {
+        if (command.action == "cancel")
+        {
+            {
+                std::lock_guard<std::mutex> lock(commands_mutex_);
+                // Drop commands that were waiting; commands sent after the
+                // cancel arrive after it in the queue and still run.
+                commands_.clear();
+                cancel_requested_ = true;
+                commands_.push_back(std::move(command));
+            }
+            commands_condition_.notify_one();
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lock(commands_mutex_);
             commands_.push_back(std::move(command));
@@ -218,6 +544,9 @@ namespace botserver
         {
             low_health_stop_ = false;
             stop_reason_.clear();
+            following_ = false;
+            follow_target_.clear();
+            cancel_requested_ = false;
             SetState("connecting", "");
             EmitStatus();
 
@@ -225,26 +554,23 @@ namespace botserver
 
             try
             {
-                BotClient client(config_.id, bus_);
-                client.SetAutoRespawn(true);
-
-                LOG_INFO("[" << config_.id << "] connecting to " << address);
-                switch (config_.auth_kind)
+                std::unique_ptr<BotClientOps> client;
+                if (config_.kind == "SMART")
                 {
-                case AuthKind::Offline:
-                    client.Connect(address, config_.auth_value);
-                    break;
-                case AuthKind::MicrosoftProfile:
-                    client.ConnectMicrosoft(address, config_.auth_value);
-                    break;
-                case AuthKind::MinecraftToken:
-                    client.ConnectMinecraftToken(address, config_.auth_value);
-                    break;
+                    client = std::make_unique<SmartBotClient>(config_.id, bus_, &cancel_requested_);
                 }
+                else
+                {
+                    client = std::make_unique<ConnectionBotClient>(config_.id, bus_);
+                }
+
+                LOG_INFO("[" << config_.id << "] connecting to " << address
+                    << " as " << config_.kind << " (MC " << McVersion() << ")");
+                client->Connect(address, config_.auth_kind, config_.auth_value);
 
                 const auto connect_start = std::chrono::steady_clock::now();
                 bool timed_out = false;
-                while (!stop_ && !client.GetShouldBeClosed() && !client.IsInPlay())
+                while (!stop_ && !client->ShouldBeClosed() && !client->IsInPlay())
                 {
                     if (std::chrono::steady_clock::now() - connect_start > std::chrono::seconds(45))
                     {
@@ -256,7 +582,7 @@ namespace botserver
 
                 if (stop_)
                 {
-                    client.Disconnect();
+                    client->Disconnect();
                     break;
                 }
 
@@ -264,9 +590,9 @@ namespace botserver
                 {
                     failure = "connection timeout";
                 }
-                else if (client.GetShouldBeClosed())
+                else if (client->ShouldBeClosed())
                 {
-                    failure = client.GetKickReason();
+                    failure = client->KickReason();
                     if (failure.empty())
                     {
                         failure = "disconnected during login";
@@ -274,24 +600,24 @@ namespace botserver
                 }
                 else
                 {
-                    UpdateSnapshot(client);
+                    UpdateSnapshot(*client);
                     SetState("connected", "");
                     EmitStatus();
-                    LOG_INFO("[" << config_.id << "] connected as " << client.GetNetworkManager()->GetMyName());
+                    LOG_INFO("[" << config_.id << "] connected as " << client->Name());
 
-                    if (active_)
+                    if (config_.kind == "SMART")
                     {
-                        RunActive(client);
+                        RunSmart(static_cast<SmartBotClient&>(*client));
                     }
                     else
                     {
-                        RunAfk(client);
+                        RunConnection(static_cast<ConnectionBotClient&>(*client));
                     }
 
-                    failure = client.GetKickReason();
+                    failure = client->KickReason();
                 }
 
-                client.Disconnect();
+                client->Disconnect();
             }
             catch (const std::exception& exception)
             {
@@ -321,14 +647,15 @@ namespace botserver
 
         following_ = false;
         follow_target_.clear();
+        cancel_requested_ = false;
         SetState("stopped", stop_reason_);
         EmitStatus();
     }
 
-    void BotInstance::RunAfk(BotClient& client)
+    void BotInstance::RunConnection(ConnectionBotClient& client)
     {
         auto last_status = std::chrono::steady_clock::now();
-        while (!stop_ && !client.GetShouldBeClosed())
+        while (!stop_ && !client.ShouldBeClosed() && client.IsInPlay())
         {
             UpdateSnapshot(client);
             if (LowHealthReached(client))
@@ -347,15 +674,15 @@ namespace botserver
         }
     }
 
-    void BotInstance::RunActive(BotClient& client)
+    void BotInstance::RunSmart(SmartBotClient& client)
     {
         auto last_status = std::chrono::steady_clock::now();
-        while (!stop_ && !client.GetShouldBeClosed())
+        while (!stop_ && !client.ShouldBeClosed())
         {
             BotCommand command;
             if (NextCommand(command, std::chrono::milliseconds(150)))
             {
-                HandleCommand(client, command);
+                HandleSmartCommand(client, command);
             }
 
             if (!client.IsInPlay())
@@ -383,7 +710,7 @@ namespace botserver
         }
     }
 
-    void BotInstance::HandleCommand(BotClient& client, const BotCommand& command)
+    void BotInstance::HandleSmartCommand(SmartBotClient& client, const BotCommand& command)
     {
         if (command.action == "follow")
         {
@@ -412,20 +739,40 @@ namespace botserver
             }
 
             following_ = false;
+            follow_target_.clear();
             const Botcraft::Position goal(
                 static_cast<int>(std::floor(command.x)),
                 static_cast<int>(std::floor(command.y)),
                 static_cast<int>(std::floor(command.z)));
 
             LOG_INFO("[" << config_.id << "] going to " << goal);
-            client.SyncAction(10000,
+            // A cancel sets cancel_requested_; SmartBotClient::Yield stops
+            // this SyncAction within one tick so the cancel command can run.
+            const Botcraft::Status status = client.SyncAction(10000,
                 [](Botcraft::BehaviourClient& c, const Botcraft::Position& g) {
                     return Botcraft::GoTo(c, g, 0);
                 }, goal);
+            if (status == Botcraft::Status::Success)
+            {
+                LOG_INFO("[" << config_.id << "] reached " << goal);
+            }
+            else
+            {
+                LOG_WARNING("[" << config_.id << "] goto " << goal << " stopped");
+            }
         }
         else if (command.action == "say")
         {
             client.SendChatMessage(command.message);
+        }
+        else if (command.action == "cancel")
+        {
+            cancel_requested_ = false;
+            following_ = false;
+            follow_target_.clear();
+            LOG_INFO("[" << config_.id << "] cancelled current action");
+            UpdateSnapshot(client);
+            EmitStatus();
         }
         else
         {
@@ -433,7 +780,7 @@ namespace botserver
         }
     }
 
-    void BotInstance::FollowStep(BotClient& client)
+    void BotInstance::FollowStep(SmartBotClient& client)
     {
         auto entity_manager = client.GetEntityManager();
         auto local_player = client.GetLocalPlayer();
@@ -464,7 +811,12 @@ namespace botserver
 
         if (!target_position)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            // Short chunks so a cancel or stop is handled quickly.
+            for (int i = 0; i < 10 && !stop_ && !cancel_requested_ &&
+                !client.ShouldBeClosed(); ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
             return;
         }
 
@@ -492,7 +844,7 @@ namespace botserver
         }
     }
 
-    void BotInstance::UpdateSnapshot(BotClient& client)
+    void BotInstance::UpdateSnapshot(BotClientOps& client)
     {
         BotSnapshot snapshot;
         {
@@ -500,19 +852,21 @@ namespace botserver
             snapshot = snapshot_;
         }
 
-        if (const auto network_manager = client.GetNetworkManager())
-        {
-            snapshot.name = network_manager->GetMyName();
-        }
+        snapshot.name = client.Name();
 
-        if (const auto local_player = client.GetLocalPlayer())
+        float health = 0.0f;
+        snapshot.has_health = client.Health(health);
+        snapshot.health = snapshot.has_health ? health : 0.0f;
+
+        double x = 0.0;
+        double y = 0.0;
+        double z = 0.0;
+        snapshot.has_position = client.Position(x, y, z);
+        if (snapshot.has_position)
         {
-            snapshot.health = local_player->GetHealth();
-            const auto position = local_player->GetPosition();
-            snapshot.x = position.x;
-            snapshot.y = position.y;
-            snapshot.z = position.z;
-            snapshot.has_position = true;
+            snapshot.x = x;
+            snapshot.y = y;
+            snapshot.z = z;
         }
 
         snapshot.following = following_;
@@ -523,20 +877,19 @@ namespace botserver
         }
     }
 
-    bool BotInstance::LowHealthReached(BotClient& client)
+    bool BotInstance::LowHealthReached(const BotClientOps& client)
     {
         if (config_.low_health_disconnect <= 0.0f)
         {
             return false;
         }
 
-        const auto local_player = client.GetLocalPlayer();
-        if (!local_player)
+        float health = 0.0f;
+        if (!client.Health(health))
         {
             return false;
         }
 
-        const float health = local_player->GetHealth();
         if (health <= 0.0f || health > config_.low_health_disconnect)
         {
             return false;
@@ -586,16 +939,18 @@ namespace botserver
         nlohmann::json data = {
             { "state", snapshot.state },
             { "name", snapshot.name },
-            { "health", snapshot.health },
             { "following", snapshot.following }
         };
+        data["health"] = snapshot.has_health
+            ? nlohmann::json(snapshot.health)
+            : nlohmann::json(nullptr);
         if (!snapshot.error.empty())
         {
             data["error"] = snapshot.error;
         }
         if (snapshot.has_position)
         {
-            data["pos"] = { snapshot.x, snapshot.y, snapshot.z };
+            data["pos"] = nlohmann::json::array({ snapshot.x, snapshot.y, snapshot.z });
         }
         else
         {

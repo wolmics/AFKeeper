@@ -10,9 +10,10 @@ starts, changes scope, or finishes.
 
 The project is a working private beta.
 
-- **BotServer (C++)**: runs `AFK` and `ACTIVE` bots on Minecraft 26.2. It has
-  follow, unfollow, goto and say commands, low-health disconnect, reconnect,
-  Botcraft device-code sign-in, TLS and optional mutual TLS.
+- **BotServer (C++)**: runs `CONNECTION` (light) and `SMART` (full) bots on
+  Minecraft 26.2. Smart commands are follow, unfollow, goto, say and cancel. It
+  has low-health disconnect, reconnect, Botcraft device-code sign-in, TLS and
+  optional mutual TLS. Old `AFK`/`ACTIVE` names are accepted as aliases.
 - **WebBackend (Python/FastAPI)**: owns website users, Minecraft account links,
   limits, admin tools, sessions and the bot API. It uses SQLite.
 - **Website**: static HTML/CSS/JS served by the backend. It has a landing page,
@@ -21,6 +22,26 @@ The project is a working private beta.
   TLS certificates, volumes and self-hosting docs.
 - **Tests**: the backend test suite runs offline with a fake Microsoft client
   and a fake or simulated BotServer.
+
+Done in step 4 (real bot kinds):
+
+- Bot kinds are `CONNECTION` (light connection-only client on Botcraft's
+  `ConnectionClient`) and `SMART` (full `SimpleBehaviourClient`). `AFK` and
+  `ACTIVE` remain input aliases and are stored in canonical form.
+- `CONNECTION` bots have no world, entity, inventory or physics managers and no
+  behaviour tree. They connect, respawn, reconnect, read chat and stop at the
+  low-health threshold. `SMART` bots add follow, unfollow, goto, say and cancel.
+- `cancel` stops a running `goto`/`follow` within about one game tick and drops
+  waiting commands.
+- BotServer protocol version 3 reports `mc_version` (server and per bot) and
+  `capabilities` (per kind and per bot). The website stores `bots.mc_version`,
+  returns `mc_version` and `capabilities` per bot, and shows the BotServer
+  version.
+- Database schema version 5 rewrites old `AFK`/`ACTIVE` rows to
+  `CONNECTION`/`SMART` and adds `bots.mc_version`.
+- Connection bots reject commands in both BotServer and WebBackend. The total
+  bot quota and the Smart bot quota remain enforced.
+- 75 offline backend tests pass, including the new step 4 tests.
 
 Done in steps 2-3 (invite-only accounts and admin-managed quotas):
 
@@ -92,9 +113,8 @@ Main gaps at the start of this plan:
 - Presets: Starter (3 accounts, 3 bots, 0 Smart), Standard (10 accounts,
   6 bots, 2 Smart), Full (20 accounts, 10 bots, 10 Smart). Custom values are
   allowed. `max_smart_bots` cannot be higher than `max_bots`.
-- Smart commands need at least one Smart bot slot. `AFK` is the connection
-  bot for now. The full `CONNECTION` / `SMART` rename comes with the bot-kind
-  step.
+- Smart commands need at least one Smart bot slot. Bot kinds are `CONNECTION`
+  and `SMART`; `AFK` and `ACTIVE` are kept as input aliases.
 - Limits are checked in one place: account linking, starting a bot, Smart
   commands, and automatic bot restore. Lowering a limit does not kill running
   bots. Disabling a user stops their bots.
@@ -135,7 +155,7 @@ Accepted design:
 | 1 | Legal and project base: GPLv3 root license, neutral name, README, NOTICE, SECURITY, CONTRIBUTING, git, CI, pinned dependencies | Done |
 | 2 | Invite-only accounts: first admin setup, admin-created users, one-time invite links, disable/enable, reset links, session revocation, last-admin guard, audit log | Done |
 | 3 | Admin-managed quotas: presets and per-user limits, enforced on link, start, command and restore | Done |
-| 4 | Real bot kinds: light connection-only bot and full Smart bot, capability reporting, cancellable commands | Not started |
+| 4 | Real bot kinds: light connection-only bot and full Smart bot, capability reporting, cancellable commands | Done |
 | 5 | Safe Minecraft sign-in: one auth service, approved app ID, browser PKCE, encrypted tokens and atomic cache | Not started |
 | 6 | Version workers: scheduler, on-demand worker images, version adapters, isolated processes, central token handoff | Not started |
 | 7 | Version matrix: CI images and live vanilla tests, version picker and honest support labels | Not started |
@@ -149,9 +169,10 @@ internet exposure.
 
 ## Notes for the next steps
 
-- Step 4 should rename `AFK` to the connection bot and `ACTIVE` to Smart in the
-  API and database, with aliases during migration. Until then the UI calls
-  `ACTIVE` "Smart" in limits so the meaning is clear.
+- Step 4 renamed `AFK` to `CONNECTION` and `ACTIVE` to `SMART` in the API and
+  database, with aliases during migration. Step 6 can use the `mc_version` and
+  `capabilities` fields from BotServer to route bots to the matching version
+  worker.
 - Step 5 needs calendar time for the Minecraft app allowlist review. Start it
   early. Private self-hosting may keep Botcraft's upstream app ID behind an
   explicit warning flag.
@@ -217,3 +238,25 @@ internet exposure.
     3.10; Linux Python 3.12 wheels exist for all pins; JS syntax check;
     the Botcraft patch applies and reverses cleanly on a fresh checkout;
     the CI YAML parses. Docker and GitHub CI were not run here.
+- **2026-12-27**: Finished step 4 (real bot kinds).
+  - BotServer: `CONNECTION` uses a light `ConnectionClient` subclass (packet
+    hooks only: chat read, player names, health, position, kick reason,
+    auto-respawn); `SMART` keeps the full `SimpleBehaviourClient`. Old
+    `AFK`/`ACTIVE` kinds are accepted as aliases and normalised.
+  - `cancel` command: `SmartBotClient::Yield` swaps the behaviour tree to null
+    when a cancel is pending, so `goto`/`follow` stop within about one tick;
+    waiting commands are dropped. `CONNECTION` bots reject commands.
+  - Protocol version 3 adds `mc_version` (server and each bot) and
+    `capabilities` (per kind and per bot). Status `health` is null until known.
+  - WebBackend: schema version 5 migrates kinds and adds `bots.mc_version`;
+    bots return `mc_version` and `capabilities`; `cancel` is a supported
+    command; BotServer `mc_version` is stored on start and shown in health and
+    the admin view. DemoBotServer mirrors the new kinds and fields.
+  - Website: Connection/Smart labels, version on bot cards, Cancel action
+    button, cancel command option, and updated capability text.
+  - Checked locally: 75 backend tests pass; JS syntax check passes; BotServer
+    sources compile and link against the prebuilt Botcraft libraries with
+    Visual Studio 2022 (the old `BotServer/build` cache points to the former
+    `C:/coding` path, so no in-place CMake rebuild was possible). A live
+    Minecraft connection was not tested.
+  - Not done yet: steps 5-10.

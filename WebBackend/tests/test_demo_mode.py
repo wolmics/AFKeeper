@@ -45,7 +45,7 @@ def create_account(client: TestClient, name: str = "DemoPlayer") -> dict:
     return response.json()
 
 
-def start_bot(client: TestClient, account_id: str, kind: str = "ACTIVE") -> dict:
+def start_bot(client: TestClient, account_id: str, kind: str = "SMART") -> dict:
     response = client.post(
         "/api/bots",
         json={"account_id": account_id, "host": "demo.example.com", "port": 25565, "kind": kind},
@@ -60,6 +60,8 @@ def test_health_reports_demo_mode(demo_client):
     assert health["demo_mode"] is True
     assert health["microsoft_signin"] is False
     assert health["bot_server"]["connected"] is True
+    assert health["bot_server"]["mc_version"] == "26.2"
+    assert "cancel" in health["bot_server"]["capabilities"]
 
 
 def test_demo_login_preset_and_admin_choice(demo_client):
@@ -75,7 +77,7 @@ def test_demo_login_preset_and_admin_choice(demo_client):
     assert me["plan"]["max_accounts"] == 3
     assert me["plan"]["max_bots"] == 3
     assert me["plan"]["max_smart_bots"] == 0
-    assert me["plan"]["allowed_kinds"] == ["AFK"]
+    assert me["plan"]["allowed_kinds"] == ["CONNECTION"]
     assert me["plan"]["can_send_commands"] is False
     assert "tier" not in me
 
@@ -129,15 +131,19 @@ def test_demo_account_and_bot_lifecycle(demo_client):
     assert account["mc_name"] == "DemoPlayer"
     assert account["reauth_required"] is False
 
-    bot = start_bot(demo_client, account["id"], "ACTIVE")
+    bot = start_bot(demo_client, account["id"], "SMART")
     assert bot["state"] == "connected"
     assert bot["name"].startswith("Demo")
+    assert bot["kind"] == "SMART"
+    assert bot["mc_version"] == "26.2"
+    assert {"cancel", "commands"} <= set(bot["capabilities"])
 
     for payload in (
         {"action": "follow", "player": "Notch"},
         {"action": "unfollow"},
         {"action": "goto", "x": 10, "y": 64, "z": -5},
         {"action": "say", "message": "hello from demo mode"},
+        {"action": "cancel"},
     ):
         response = demo_client.post(
             f"/api/bots/{bot['bot_id']}/commands", json=payload, headers=ORIGIN
@@ -150,15 +156,26 @@ def test_demo_account_and_bot_lifecycle(demo_client):
     assert demo_client.get("/api/bots").json() == []
 
 
-def test_demo_afk_bot_rejects_commands(demo_client):
+def test_demo_connection_bot_rejects_commands_with_legacy_alias(demo_client):
     demo_login(demo_client)
-    account = create_account(demo_client, "AfkDemo")
+    account = create_account(demo_client, "ConnectionDemo")
     bot = start_bot(demo_client, account["id"], "AFK")
+    assert bot["kind"] == "CONNECTION"
+    assert "commands" not in bot["capabilities"]
 
     response = demo_client.post(
         f"/api/bots/{bot['bot_id']}/commands", json={"action": "unfollow"}, headers=ORIGIN
     )
     assert response.status_code == 409
+    assert "CONNECTION" in response.json()["message"]
+
+
+def test_demo_active_alias_starts_smart_bot(demo_client):
+    demo_login(demo_client, "aliases")
+    account = create_account(demo_client, "AliasDemo")
+    bot = start_bot(demo_client, account["id"], "ACTIVE")
+    assert bot["kind"] == "SMART"
+    assert "cancel" in bot["capabilities"]
 
 
 def test_demo_accounts_and_bots_are_isolated_per_user(demo_client):

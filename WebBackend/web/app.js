@@ -260,6 +260,18 @@ async function submitTokenForm(event) {
 
 /* ---------- header / plan ---------- */
 
+function kindLabel(kind) {
+  if (kind === "CONNECTION" || kind === "AFK") return "Connection";
+  if (kind === "SMART" || kind === "ACTIVE") return "Smart";
+  return kind || "?";
+}
+
+function kindOptionLabel(kind) {
+  return kind === "SMART"
+    ? "Smart — full client, accepts commands"
+    : "Connection — light, keeps the account online";
+}
+
 function renderHeader() {
   const me = state.me;
   if (!me) return;
@@ -282,7 +294,7 @@ function renderHeader() {
   $("admin-tab").classList.toggle("hidden", !me.is_admin);
   $("admin-shortcut").classList.toggle("hidden", !me.is_admin);
 
-  text("tier-summary", `${plan.name} plan: ${plan.max_accounts} accounts, ${plan.max_bots} bots, ${plan.max_smart_bots} Smart ${plan.max_smart_bots === 1 ? "slot" : "slots"} · ${plan.max_smart_bots > 0 ? "AFK and Smart bots" : "AFK bots only"} · low-health disconnect.`);
+  text("tier-summary", `${plan.name} plan: ${plan.max_accounts} accounts, ${plan.max_bots} bots, ${plan.max_smart_bots} Smart ${plan.max_smart_bots === 1 ? "slot" : "slots"} · ${plan.max_smart_bots > 0 ? "Connection and Smart bots" : "Connection bots only"} · low-health disconnect.`);
 
   renderSettings();
 }
@@ -444,9 +456,7 @@ function applyPlanToForm() {
   for (const allowed of plan.allowed_kinds) {
     const option = document.createElement("option");
     option.value = allowed;
-    option.textContent = allowed === "AFK"
-      ? "AFK — keep online"
-      : "ACTIVE (Smart) — accepts commands";
+    option.textContent = kindOptionLabel(allowed);
     kind.append(option);
   }
   if (plan.allowed_kinds.includes(previous)) kind.value = previous;
@@ -464,14 +474,14 @@ function updateStartNote() {
   const smartUsed = usage.smart_bots || 0;
   const smartFull = plan.max_smart_bots > 0 && smartUsed >= plan.max_smart_bots;
   const kind = $("start-kind");
-  const activeOption = [...kind.options].find((option) => option.value === "ACTIVE");
-  if (activeOption) {
-    activeOption.disabled = smartFull && kind.value !== "ACTIVE";
-    activeOption.textContent = smartFull
-      ? `ACTIVE (Smart) — Smart limit reached (${plan.max_smart_bots})`
-      : "ACTIVE (Smart) — accepts commands";
+  const smartOption = [...kind.options].find((option) => option.value === "SMART");
+  if (smartOption) {
+    smartOption.disabled = smartFull && kind.value !== "SMART";
+    smartOption.textContent = smartFull
+      ? `Smart — Smart limit reached (${plan.max_smart_bots})`
+      : kindOptionLabel("SMART");
   }
-  if (smartFull && kind.value === "ACTIVE") kind.value = "AFK";
+  if (smartFull && kind.value === "SMART") kind.value = "CONNECTION";
 
   const atBotLimit = usage.bots >= plan.max_bots;
   $("start-bot-form").querySelector("button[type=submit]").disabled =
@@ -482,9 +492,9 @@ function updateStartNote() {
   } else if (atBotLimit) {
     note = `You already run the maximum ${plan.max_bots} bots for your plan.`;
   } else if (plan.max_smart_bots === 0) {
-    note = "Your plan does not include Smart bots. AFK bots are available.";
+    note = "Your plan does not include Smart bots. Connection bots are available.";
   } else if (smartFull) {
-    note = `All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start an AFK bot.`;
+    note = `All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start a Connection bot.`;
   } else {
     note = `Smart bots: ${smartUsed}/${plan.max_smart_bots} slots in use.`;
   }
@@ -522,7 +532,7 @@ function renderBots() {
     name.textContent = bot.name || "Connecting…";
     const sub = document.createElement("div");
     sub.className = "muted";
-    sub.textContent = `${names.get(bot.account_id) || bot.account_id} · ${bot.kind} · ${bot.host}:${bot.port}`;
+    sub.textContent = `${names.get(bot.account_id) || bot.account_id} · ${kindLabel(bot.kind)} · ${bot.host}:${bot.port}${bot.mc_version ? ` · MC ${bot.mc_version}` : ""}`;
     title.append(name, sub);
 
     const pill = document.createElement("span");
@@ -576,6 +586,26 @@ function renderBots() {
         banner(error.message);
       }
     };
+    if (bot.kind === "SMART") {
+      const cancel = document.createElement("button");
+      cancel.className = "ghost";
+      cancel.textContent = "Cancel action";
+      cancel.disabled = bot.state !== "connected"
+        || !(bot.capabilities || []).includes("cancel");
+      cancel.onclick = async () => {
+        try {
+          await api(`/bots/${bot.bot_id}/commands`, {
+            method: "POST",
+            body: JSON.stringify({ action: "cancel" }),
+          });
+          banner("Cancel sent.", "ok", true);
+          await loadBots();
+        } catch (error) {
+          banner(error.message);
+        }
+      };
+      footer.append(cancel);
+    }
     footer.append(stop);
 
     if (bot.error) {
@@ -631,14 +661,14 @@ function renderCommandOptions() {
   $("readonly-commands").classList.toggle("hidden", allowed);
   if (!allowed) {
     text("readonly-commands",
-      "Your plan does not include Smart bots: you can watch chat, but follow/goto/say " +
+      "Your plan does not include Smart bots: you can watch chat, but follow/goto/say/cancel " +
       "need at least one Smart bot slot. An admin can raise your limit.");
     return;
   }
 
   const select = $("command-bot");
   const previous = select.value;
-  const active = state.bots.filter((bot) => bot.kind === "ACTIVE");
+  const active = state.bots.filter((bot) => bot.kind === "SMART");
   select.replaceChildren();
   for (const bot of active) {
     const option = document.createElement("option");
@@ -650,8 +680,8 @@ function renderCommandOptions() {
 
   $("command-form").querySelector("button").disabled = active.length === 0;
   $("command-hint").textContent = active.length
-    ? "Commands are queued by BotServer while the Smart (ACTIVE) bot is connected."
-    : "Start a Smart (ACTIVE) bot to use commands.";
+    ? "Commands are queued by BotServer while the Smart bot is connected. Cancel stops the current action and drops waiting commands."
+    : "Start a Smart bot to use commands.";
 }
 
 function syncCommandFields() {
@@ -883,7 +913,7 @@ function renderAdmin() {
     statCard("Pending resets", usersStats.reset_required),
     statCard("Accounts", data.stats.accounts),
     statCard("Running bots", data.stats.bots.running, Object.entries(data.stats.bots.by_state).map(([key, value]) => `${key} ${value}`).join(" · ")),
-    statCard("BotServer", data.bot_server.connected ? "connected" : "offline", `${data.bot_server.bots} bots · ${data.bot_server.features.join(", ") || "no features"}`),
+    statCard("BotServer", data.bot_server.connected ? "connected" : "offline", `${data.bot_server.bots} bots · MC ${data.bot_server.mc_version || "?"} · ${data.bot_server.features.join(", ") || "no features"}`),
     statCard("Uptime", `${Math.floor(data.uptime_s / 3600)}h ${Math.floor((data.uptime_s % 3600) / 60)}m`),
     statCard("New in 24h", usersStats.new_24h, byPreset),
   );
@@ -903,7 +933,7 @@ function renderAdmin() {
       bot.owner_email || bot.owner_name || "—",
       bot.mc_name || bot.account_id,
       `${bot.host}:${bot.port}`,
-      bot.kind,
+      kindLabel(bot.kind),
       bot.state,
       bot.health === null || bot.health === undefined ? "—" : Number(bot.health).toFixed(1),
       bot.low_health_disconnect > 0 ? `≤ ${bot.low_health_disconnect}` : "off",
@@ -1398,13 +1428,13 @@ async function boot() {
     if (!state.me) return;
     const plan = state.me.plan;
     const kind = $("start-kind").value;
-    if (kind === "ACTIVE") {
+    if (kind === "SMART") {
       if (plan.max_smart_bots <= 0) {
         banner("Your plan does not include Smart bots. An admin can raise your Smart bot limit.");
         return;
       }
       if ((state.me.usage.smart_bots || 0) >= plan.max_smart_bots) {
-        banner(`All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start an AFK bot.`);
+        banner(`All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start a Connection bot.`);
         return;
       }
     }

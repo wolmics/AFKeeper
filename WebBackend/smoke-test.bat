@@ -35,16 +35,18 @@ if not defined ACC goto :failed
 echo account: %ACC%
 
 echo == start bot
-> "%TMPD%\bot.json" echo {"account_id":"%ACC%","host":"mc.example.com","port":25565,"kind":"ACTIVE"}
+> "%TMPD%\bot.json" echo {"account_id":"%ACC%","host":"mc.example.com","port":25565,"kind":"SMART"}
 for /f "usebackq delims=" %%I in (`curl -s -b "%JAR%" -H "Content-Type: application/json" --data-binary "@%TMPD%\bot.json" "%BASE%/api/bots" ^| python -c "import json,sys;print(json.load(sys.stdin)['bot_id'])"`) do set "BOT=%%I"
 if not defined BOT goto :failed
 echo bot: %BOT%
 
 > "%TMPD%\say.json" echo {"action":"say","message":"hello from smoke-test.bat"}
 curl -s -o NUL -w "say: %%{http_code}\n" -b "%JAR%" -H "Content-Type: application/json" --data-binary "@%TMPD%\say.json" "%BASE%/api/bots/%BOT%/commands"
+> "%TMPD%\cancel.json" echo {"action":"cancel"}
+curl -s -o NUL -w "cancel: %%{http_code}\n" -b "%JAR%" -H "Content-Type: application/json" --data-binary "@%TMPD%\cancel.json" "%BASE%/api/bots/%BOT%/commands"
 curl -s -o NUL -w "stop: %%{http_code}\n" -b "%JAR%" -X DELETE "%BASE%/api/bots/%BOT%"
 
-echo done: expect say/stop 204 above.
+echo done: expect say/cancel/stop 204 above.
 exit /b 0
 
 :nopython

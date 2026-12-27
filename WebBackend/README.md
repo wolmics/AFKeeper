@@ -26,11 +26,12 @@ browser ──HTTPS──> WebBackend ──wss:// + token (+ mTLS)──> BotSe
 - **Change password** in Settings: verifies the current password, stores a new
   scrypt hash, signs out all other sessions and keeps this browser signed in.
 - **Presets and per-user limits** enforced on the server:
-  - **Starter**: 3 accounts, 3 bots, 0 Smart bots (AFK only, read-only chat).
+  - **Starter**: 3 accounts, 3 bots, 0 Smart bots (Connection only, read-only chat).
   - **Standard**: 10 accounts, 6 bots, 2 Smart bots.
   - **Full**: 20 accounts, 10 bots, 10 Smart bots.
-  - Custom values are allowed (`max_smart_bots <= max_bots`). Smart bots are
-    stored as `ACTIVE` until the bot-kind split step.
+  - Custom values are allowed (`max_smart_bots <= max_bots`). Bot kinds are
+    `CONNECTION` (light client) and `SMART` (full client); the old names `AFK`
+    and `ACTIVE` are accepted as input aliases and stored in canonical form.
 - **Botcraft sign-in in BotServer**: linking a Minecraft account starts
   Botcraft's Microsoft device flow (`--botcraft-auth`). Botcraft stores the
   refresh token in its own cache and the website only keeps the profile key.
@@ -38,7 +39,7 @@ browser ──HTTPS──> WebBackend ──wss:// + token (+ mTLS)──> BotSe
   status/preset/limits/admin role, disable/enable, reset password, new invite,
   sign out sessions, running bots, stats and audit log.
 - **Bot lifecycle**: start, stop, live status, low-health disconnect, chat
-  events over SSE.
+  events over SSE. Bots report their Minecraft version and capabilities.
 - Microsoft sign-in for *website* accounts (separate from Minecraft links) with
   the public device-code flow: optional toggle, off by default, no Azure app.
 - TLS (wss://) and optional mutual TLS towards BotServer. The Docker Compose
@@ -79,7 +80,7 @@ the backend with `DEMO_MODE=false`. In live mode:
 4. The user opens the link, sets a password and is signed in.
 5. Click **Link a Minecraft account**, open the displayed
    `https://www.microsoft.com/link`, and enter the code.
-6. Start an AFK/ACTIVE (Smart) client on your server.
+6. Start a Connection or Smart client on your server.
 
 In demo mode you can also use the demo sign-in at the bottom of the login card,
 pick a preset and tick **Demo admin** to open the admin panel without setup.
@@ -138,7 +139,8 @@ Limits are checked in one place, `BotService`, for account linking, starting a
 bot, Smart commands and automatic restore. Lowering a limit never stops running
 bots; it blocks new starts, new commands when no Smart slot remains, and
 auto-restore beyond the current limits. `can_send_commands` is true only when
-`max_smart_bots > 0`. Smart bots use the existing `ACTIVE` kind.
+`max_smart_bots > 0`. Smart bots use the `SMART` kind; quota queries count
+rows with `kind = 'SMART'`.
 
 Public registration (`REGISTRATION_ENABLED=true`, off by default) creates a
 user with `DEFAULT_PRESET` and never grants admin.
@@ -215,10 +217,10 @@ must come from an allowed origin. API responses send `Cache-Control: no-store`.
 | POST | `/accounts/demo` | demo only: simulated account |
 | DELETE | `/accounts/{id}` | unlink (refused while a bot uses it) |
 | GET | `/bots` | running bots with live state |
-| POST | `/bots` | `{account_id,host,port,kind,low_health_disconnect}` (quota checked) |
-| GET | `/bots/{id}` | one bot |
+| POST | `/bots` | `{account_id,host,port,kind?,low_health_disconnect?}`; kind `CONNECTION` (default), `SMART` or legacy `AFK`/`ACTIVE` alias (quota checked) |
+| GET | `/bots/{id}` | one bot (includes `mc_version` and `capabilities`) |
 | DELETE | `/bots/{id}` | stop a bot |
-| POST | `/bots/{id}/commands` | follow/unfollow/goto/say (needs a Smart slot and an ACTIVE bot) |
+| POST | `/bots/{id}/commands` | follow/unfollow/goto/say/cancel (needs a Smart slot and a SMART bot) |
 | GET | `/events` | SSE: `snapshot`, then bot/chat/account events |
 | GET | `/admin/overview` | admin: stats, users, bots, presets, recent audit |
 | POST | `/admin/users` | admin: create invited user → `{url,expires_at,purpose,user}` |
@@ -343,13 +345,15 @@ live mode) see [`TESTING.md`](TESTING.md) and [`test.env`](test.env).
 Tests use temporary SQLite files, a fake Microsoft client, a fake BotServer and
 the demo BotServer, so they run offline. They cover first-admin setup, invites,
 resets, disabling, session revocation, the last-admin guard, audit log
-redaction, preset and custom quota enforcement, restore limits and schema
-migration.
+redaction, preset and custom quota enforcement, restore limits, bot kinds and
+legacy aliases, capability/version reporting, cancel and schema migration.
 
 ## Schema upgrade
 
-The database is at schema version 4. Opening an older file upgrades it in
-place. Version 1–3 files get `users.status`, `users.quota_preset`,
+The database is at schema version 5. Opening an older file upgrades it in
+place. Version 4 files get `bots.mc_version` and have `AFK`/`ACTIVE` bot kinds
+rewritten to `CONNECTION`/`SMART`. Version 1–3 files also get the earlier
+account and quota schema: `users.status`, `users.quota_preset`,
 `users.max_accounts`, `users.max_bots`, `users.max_smart_bots`, the
 `user_tokens` table and the `audit_log` table. Old fixed tiers map to presets:
 tier 2 users and admins become Full (20/10/10), other users become Starter
@@ -369,6 +373,8 @@ table.
 - BotServer treats every manager as equal; the backend is the only intended
   client, so keep its port private.
 - Commands are fire-and-forget (BotServer returns "queued", not "arrived").
+  `cancel` stops the current `goto`/`follow` within about one game tick and
+  drops waiting commands.
 - There is no email server: admins deliver invite and reset links themselves.
   Two-factor login is not implemented.
 

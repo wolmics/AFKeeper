@@ -64,17 +64,19 @@ you want a clean first run. Checklist:
    sees `Starter`, `0/3` accounts, `0/3` bots and `0/0` Smart.
 4. As the Starter user, link a Minecraft account (Accounts → Link a Minecraft
    account; the simulated Botcraft flow shows a code and links after ~3 s).
-   Start an AFK client with “disconnect at health” 6 and confirm the card shows
-   `≤ 6 hp`. The client type list offers only AFK and the note says the plan
-   does not include Smart bots.
+   Start a Connection client with “disconnect at health” 6 and confirm the card
+   shows `≤ 6 hp`. The client type list offers only Connection and the note says
+   the plan does not include Smart bots.
 5. In the private window, try to start a Smart bot from a plan that has none:
    it is not offered. As the admin, edit the user in **Admin → Users**: change
    the preset to Standard and press **Save**. The limits become 10 / 6 / 2.
 6. Back in the user window (wait for the 4 s refresh or use Refresh), create
-   more simulated accounts and start Smart (ACTIVE) bots. Two start; with two
+   more simulated accounts and start Smart bots. Two start; with two
    running, the Smart option shows “Smart limit reached (2)” and the server
    rejects a third with 409. Send `say "hello"` to a Smart bot: the Chat panel
-   shows the message. An AFK bot rejects commands.
+   shows the message. Send `cancel` (or press **Cancel action** on the bot
+   card): waiting commands are dropped and `following` clears. A Connection bot
+   rejects commands.
 7. **Custom limits and errors:** as admin, set Max bots to 4 and Max Smart to 5
    and press Save: the server answers `max_smart_bots cannot be higher than
    max_bots`. Set them to 4 / 3 and Save: the user keeps the Standard preset
@@ -99,8 +101,8 @@ you want a clean first run. Checklist:
     wait 5 seconds, the edit is still there. **Refresh** reloads the data.
 11. **Demo login:** log out and use the demo box at the bottom of the login
     card: pick a preset and tick **Demo admin** to open the admin panel, or
-    pick Starter without admin to see the read-only chat notice and AFK-only
-    plans. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
+    pick Starter without admin to see the read-only chat notice and
+    Connection-only plans. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
     so the Create account tab is visible; new accounts get Starter and are
     never admin. With `REGISTRATION_ENABLED=false` the tab and hero button are
     hidden and the login card says accounts are invite-only.
@@ -119,9 +121,9 @@ cd WebBackend
 smoke-test.bat
 ```
 
-It signs in a demo user with the Full preset, creates an account and an ACTIVE
-bot, sends `say` and stops the bot. Expect `say: 204` and `stop: 204`; errors
-come back as `{"error":"...","message":"..."}`. Pass another base URL as the
+It signs in a demo user with the Full preset, creates an account and a SMART
+bot, sends `say`, `cancel` and stops the bot. Expect `say: 204`, `cancel: 204`
+and `stop: 204`; errors come back as `{"error":"...","message":"..."}`. Pass another base URL as the
 first argument if you changed the port: `smoke-test.bat http://127.0.0.1:9000`.
 
 ## 2b. BotServer TLS (wss://) locally
@@ -174,8 +176,9 @@ python afk_login.py --manager-token test-botserver-token --seconds 120
 ```
 
 `afk_login.py` prints a Microsoft device-code URL and signs in for real, then
-starts an AFK bot (defaults: mc.example.com:25567). The first bot takes ~20 s
-to load assets; watch `event.status` reach `connected` with health 20.
+starts a CONNECTION bot (defaults: mc.example.com:25567). The first Smart bot
+takes ~20 s to load assets; watch `event.status` reach `connected` with health
+20.
 
 To check the manager-driven sign-in path directly, send
 `{"id":"a1","type":"auth.start","login_id":"login_1","data":{"profile":"bs-test"}}`
@@ -194,16 +197,16 @@ is **off** by default (`MICROSOFT_SIGNIN=false` in `test.env`); set it to
    from `test.env`).
 2. **Admin → Create user**: create a user, copy the invite link and open it in
    a private window. Set a password. The new user starts with the Starter
-   preset (AFK only).
+   preset (Connection only).
 3. **Accounts → Link a Minecraft account**. Open
    `https://www.microsoft.com/link` and enter the code shown. The account must
    own Minecraft.
 4. Wait for the account to appear as `Botcraft` / `Linked`.
-5. **Clients**: start an AFK client on `mc.example.com` port `25567` with
-   low-health disconnect enabled.
+5. **Clients**: start a Connection client on `mc.example.com` port `25567`
+   with low-health disconnect enabled.
 6. As admin, raise the user to Standard or Full (or set custom limits) in
-   **Admin → Users**, then reload the user window and start a Smart (ACTIVE)
-   client and use `say` / `goto` / `follow`.
+   **Admin → Users**, then reload the user window and start a Smart client and
+   use `say` / `goto` / `follow` / `cancel`.
 7. As admin, try **Reset password**, **Disable** (their bot stops) and
    **Enable**, and check the **Audit log**.
 

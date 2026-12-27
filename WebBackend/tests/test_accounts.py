@@ -346,9 +346,9 @@ def test_admin_create_validates_preset_and_limits(client):
     assert me["plan"]["max_accounts"] == 10
     assert me["plan"]["max_bots"] == 4
     assert me["plan"]["max_smart_bots"] == 4
-    assert me["plan"]["allowed_kinds"] == ["AFK", "ACTIVE"]
+    assert me["plan"]["allowed_kinds"] == ["CONNECTION", "SMART"]
     assert me["plan"]["can_send_commands"] is True
-    assert me["plan"]["commands"] == ["follow", "unfollow", "goto", "say"]
+    assert me["plan"]["commands"] == ["follow", "unfollow", "goto", "say", "cancel"]
 
 
 def test_invite_regeneration_and_rules(client):
@@ -483,7 +483,7 @@ def test_disable_enable_and_session_rules(client, app, fake_botserver):
     account_id = done.json()["account_id"]
     bot = client.post(
         "/api/bots",
-        json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "CONNECTION"},
         headers=ORIGIN,
     )
     assert bot.status_code == 201, bot.text

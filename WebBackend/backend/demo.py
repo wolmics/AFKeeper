@@ -6,9 +6,10 @@
 Same surface as `BotServerClient` (connected, snapshot, start/stop/request), but
 no socket, no Minecraft account and no game server. Bots immediately report as
 connected, drift their position every few seconds and accept every supported
-command. This exists so the website can be exercised without a real Minecraft
-account or server; it is refused on non-loopback hosts and in production by the
-config guard.
+command. Smart bots run commands; Connection bots refuse them, like the real
+BotServer. This exists so the website can be exercised without a real
+Minecraft account or server; it is refused on non-loopback hosts and in
+production by the config guard.
 """
 
 from __future__ import annotations
@@ -18,7 +19,11 @@ import logging
 import uuid
 from typing import Awaitable, Callable
 
+from . import plans
+
 log = logging.getLogger(__name__)
+
+DEMO_MC_VERSION = "26.2"
 
 
 class DemoBotServer:
@@ -33,6 +38,10 @@ class DemoBotServer:
         self._on_auth = on_auth
         self.connected = True
         self.features = {"botcraft-auth", "low-health-disconnect"}
+        self.mc_version = DEMO_MC_VERSION
+        self.capabilities = {
+            kind: plans.capabilities_for(kind) for kind in plans.KINDS
+        }
         self.snapshot: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._auth_tasks: dict[str, asyncio.Task] = {}
@@ -89,9 +98,12 @@ class DemoBotServer:
             return {"ok": True}
 
         if message_type == "bot.start":
-            kind = data.get("kind")
-            if kind not in {"AFK", "ACTIVE"}:
-                return {"ok": False, "error": "kind must be AFK or ACTIVE"}
+            kind = plans.normalize_kind(str(data.get("kind") or ""))
+            if kind is None:
+                return {
+                    "ok": False,
+                    "error": "kind must be CONNECTION or SMART",
+                }
             if bot_id in self.snapshot:
                 return {"ok": False, "error": "bot already exists"}
 
@@ -99,6 +111,8 @@ class DemoBotServer:
             self.snapshot[bot_id] = {
                 "bot_id": bot_id,
                 "kind": kind,
+                "mc_version": self.mc_version,
+                "capabilities": plans.capabilities_for(kind),
                 "host": data.get("host"),
                 "port": data.get("port"),
                 "state": "connected",
@@ -138,6 +152,8 @@ class DemoBotServer:
             entry = self.snapshot.get(bot_id)
             if entry is None:
                 return {"ok": False, "error": f"unknown bot_id {bot_id}"}
+            if entry.get("kind") != plans.KIND_SMART:
+                return {"ok": False, "error": "CONNECTION bots do not run commands"}
             if entry.get("state") != "connected":
                 return {"ok": False, "error": "the bot is not connected"}
 
@@ -145,6 +161,8 @@ class DemoBotServer:
             if action == "follow":
                 entry["following"] = True
             elif action == "unfollow":
+                entry["following"] = False
+            elif action == "cancel":
                 entry["following"] = False
             elif action == "goto":
                 entry["pos"] = [float(data["x"]), float(data["y"]), float(data["z"])]

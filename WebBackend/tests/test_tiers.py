@@ -112,7 +112,7 @@ def demo_account(client: TestClient, name: str) -> dict:
 
 
 def start_bot(
-    client: TestClient, account_id: str, kind: str = "AFK", low_health: float = 0
+    client: TestClient, account_id: str, kind: str = "CONNECTION", low_health: float = 0
 ):
     return client.post(
         "/api/bots",
@@ -176,9 +176,9 @@ def test_first_admin_setup_and_health_flag(plan_client):
     assert me["plan"]["max_accounts"] == 20
     assert me["plan"]["max_bots"] == 10
     assert me["plan"]["max_smart_bots"] == 10
-    assert me["plan"]["allowed_kinds"] == ["AFK", "ACTIVE"]
+    assert me["plan"]["allowed_kinds"] == ["CONNECTION", "SMART"]
     assert me["plan"]["can_send_commands"] is True
-    assert me["plan"]["commands"] == ["follow", "unfollow", "goto", "say"]
+    assert me["plan"]["commands"] == ["follow", "unfollow", "goto", "say", "cancel"]
 
     assert plan_client.get("/api/health").json()["setup_required"] is False
 
@@ -212,7 +212,7 @@ def test_password_registration_login_and_session(plan_client):
     assert me["plan"]["max_accounts"] == 3
     assert me["plan"]["max_bots"] == 3
     assert me["plan"]["max_smart_bots"] == 0
-    assert me["plan"]["allowed_kinds"] == ["AFK"]
+    assert me["plan"]["allowed_kinds"] == ["CONNECTION"]
     assert me["plan"]["can_send_commands"] is False
     assert me["usage"]["smart_bots"] == 0
 
@@ -270,12 +270,12 @@ def test_starter_limits_and_smart_bots_require_slots(plan_client):
     assert fourth.status_code == 409
     assert "at most 3 linked accounts" in fourth.json()["message"]
 
-    afk = start_bot(plan_client, accounts[0]["id"], "AFK", low_health=7)
+    afk = start_bot(plan_client, accounts[0]["id"], "CONNECTION", low_health=7)
     assert afk.status_code == 201, afk.text
     afk_bot = afk.json()
     assert afk_bot["low_health_disconnect"] == 7.0
 
-    active = start_bot(plan_client, accounts[1]["id"], "ACTIVE")
+    active = start_bot(plan_client, accounts[1]["id"], "SMART")
     assert active.status_code == 403
     assert "Smart bots" in active.json()["message"]
 
@@ -345,7 +345,7 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     assert me["plan"]["max_accounts"] == 10
     assert me["plan"]["max_bots"] == 6
     assert me["plan"]["max_smart_bots"] == 2
-    assert me["plan"]["allowed_kinds"] == ["AFK", "ACTIVE"]
+    assert me["plan"]["allowed_kinds"] == ["CONNECTION", "SMART"]
     assert me["plan"]["can_send_commands"] is True
 
     assert plan_client.get(f"/api/auth/invites/{token}").status_code == 404
@@ -355,20 +355,20 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     assert reused.status_code == 400
 
     accounts = [demo_account(plan_client, f"Std{n}") for n in range(7)]
-    first = start_bot(plan_client, accounts[0]["id"], "ACTIVE")
-    second = start_bot(plan_client, accounts[1]["id"], "ACTIVE")
+    first = start_bot(plan_client, accounts[0]["id"], "SMART")
+    second = start_bot(plan_client, accounts[1]["id"], "SMART")
     assert first.status_code == 201 and second.status_code == 201
-    third_smart = start_bot(plan_client, accounts[2]["id"], "ACTIVE")
+    third_smart = start_bot(plan_client, accounts[2]["id"], "SMART")
     assert third_smart.status_code == 409
     assert "at most 2 Smart bots" in third_smart.json()["message"]
 
     afk_bot_id = None
     for index in range(2, 6):
-        started = start_bot(plan_client, accounts[index]["id"], "AFK")
+        started = start_bot(plan_client, accounts[index]["id"], "CONNECTION")
         assert started.status_code == 201, started.text
         if index == 2:
             afk_bot_id = started.json()["bot_id"]
-    seventh = start_bot(plan_client, accounts[6]["id"], "AFK")
+    seventh = start_bot(plan_client, accounts[6]["id"], "CONNECTION")
     assert seventh.status_code == 409
     assert "at most 6 bots" in seventh.json()["message"]
 
@@ -448,8 +448,8 @@ def test_lowering_limits_keeps_running_bots_but_blocks_new_actions(plan_client):
     accept(plan_client, created["url"])
 
     accounts = [demo_account(plan_client, f"Full{n}") for n in range(3)]
-    first = start_bot(plan_client, accounts[0]["id"], "ACTIVE")
-    second = start_bot(plan_client, accounts[1]["id"], "ACTIVE")
+    first = start_bot(plan_client, accounts[0]["id"], "SMART")
+    second = start_bot(plan_client, accounts[1]["id"], "SMART")
     assert first.status_code == 201 and second.status_code == 201
     bot1 = first.json()["bot_id"]
     bot2 = second.json()["bot_id"]
@@ -473,7 +473,7 @@ def test_lowering_limits_keeps_running_bots_but_blocks_new_actions(plan_client):
     assert me["plan"]["max_smart_bots"] == 0
     assert me["usage"] == {"accounts": 3, "bots": 2, "smart_bots": 2}
 
-    blocked_smart = start_bot(plan_client, accounts[2]["id"], "ACTIVE")
+    blocked_smart = start_bot(plan_client, accounts[2]["id"], "SMART")
     assert blocked_smart.status_code == 403
     assert "Smart bots" in blocked_smart.json()["message"]
     blocked_command = plan_client.post(
@@ -482,11 +482,11 @@ def test_lowering_limits_keeps_running_bots_but_blocks_new_actions(plan_client):
     assert blocked_command.status_code == 403
     assert "Smart commands" in blocked_command.json()["message"]
 
-    afk = start_bot(plan_client, accounts[2]["id"], "AFK")
+    afk = start_bot(plan_client, accounts[2]["id"], "CONNECTION")
     assert afk.status_code == 201, afk.text
     at_limit = plan_client.post(
         "/api/bots",
-        json={"account_id": accounts[2]["id"], "host": "demo.example.com", "kind": "AFK"},
+        json={"account_id": accounts[2]["id"], "host": "demo.example.com", "kind": "CONNECTION"},
         headers=ORIGIN,
     )
     assert at_limit.status_code == 409
@@ -516,12 +516,12 @@ def test_restore_respects_bot_limit_and_disabled_owner(plan_client):
     logout(plan_client)
     accept(plan_client, created["url"])
     accounts = [demo_account(plan_client, f"Res{n}") for n in range(3)]
-    first = start_bot(plan_client, accounts[0]["id"], "AFK")
-    second = start_bot(plan_client, accounts[1]["id"], "AFK")
+    first = start_bot(plan_client, accounts[0]["id"], "CONNECTION")
+    second = start_bot(plan_client, accounts[1]["id"], "CONNECTION")
     assert first.status_code == 201 and second.status_code == 201
     bot1 = first.json()["bot_id"]
     assert plan_client.delete(f"/api/bots/{bot1}", headers=ORIGIN).status_code == 204
-    third = start_bot(plan_client, accounts[2]["id"], "AFK")
+    third = start_bot(plan_client, accounts[2]["id"], "CONNECTION")
     assert third.status_code == 201
     service = plan_client.app.state.service
     assert len(service.bots.snapshot) == 2
@@ -587,7 +587,7 @@ def test_disabling_user_stops_bots_and_revokes_access(plan_client):
     logout(plan_client)
     accept(plan_client, created["url"])
     accounts = [demo_account(plan_client, "Dis1"), demo_account(plan_client, "Dis2")]
-    started = start_bot(plan_client, accounts[0]["id"], "AFK")
+    started = start_bot(plan_client, accounts[0]["id"], "CONNECTION")
     assert started.status_code == 201
     player_token = plan_client.cookies.get("bs_session")
     assert player_token

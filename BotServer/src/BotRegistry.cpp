@@ -19,6 +19,22 @@ namespace botserver
             return value;
         }
 
+        /// Canonical kind for managers and the database. Legacy AFK/ACTIVE
+        /// names from older managers are accepted as aliases.
+        std::string NormalizeKind(const std::string& value)
+        {
+            const std::string upper = ToUpper(value);
+            if (upper == "AFK")
+            {
+                return "CONNECTION";
+            }
+            if (upper == "ACTIVE")
+            {
+                return "SMART";
+            }
+            return upper;
+        }
+
         nlohmann::json BotInfo(const BotInstance& bot)
         {
             const BotConfig& config = bot.Config();
@@ -27,14 +43,18 @@ namespace botserver
             nlohmann::json info = {
                 { "bot_id", config.id },
                 { "kind", config.kind },
+                { "mc_version", McVersion() },
+                { "capabilities", CapabilitiesForKind(config.kind) },
                 { "host", config.host },
                 { "port", config.port },
                 { "state", snapshot.state },
                 { "name", snapshot.name },
-                { "health", snapshot.health },
                 { "following", snapshot.following },
                 { "low_health_disconnect", config.low_health_disconnect }
             };
+            info["health"] = snapshot.has_health
+                ? nlohmann::json(snapshot.health)
+                : nlohmann::json(nullptr);
 
             if (snapshot.has_position)
             {
@@ -87,8 +107,13 @@ namespace botserver
 
         const nlohmann::json message = {
             { "type", "sync" },
-            { "protocol_version", 2 },
+            { "protocol_version", 3 },
+            { "mc_version", McVersion() },
             { "features", std::move(features) },
+            { "capabilities", {
+                { "CONNECTION", CapabilitiesForKind("CONNECTION") },
+                { "SMART", CapabilitiesForKind("SMART") }
+            } },
             { "bots", std::move(bots) }
         };
         return message.dump();
@@ -148,10 +173,10 @@ namespace botserver
 
             BotConfig config;
             config.id = bot_id;
-            config.kind = ToUpper(data.value("kind", "AFK"));
-            if (config.kind != "AFK" && config.kind != "ACTIVE")
+            config.kind = NormalizeKind(data.value("kind", "CONNECTION"));
+            if (config.kind != "CONNECTION" && config.kind != "SMART")
             {
-                return fail("kind must be AFK or ACTIVE");
+                return fail("kind must be CONNECTION or SMART (legacy aliases AFK and ACTIVE are accepted)");
             }
 
             config.host = data.value("host", "");
@@ -235,6 +260,10 @@ namespace botserver
             {
                 return fail("unknown bot_id '" + bot_id + "'");
             }
+            if (bot->Config().kind != "SMART")
+            {
+                return fail("CONNECTION bots do not run commands; use a SMART bot");
+            }
 
             if (!message.contains("data") || !message["data"].is_object())
             {
@@ -275,6 +304,11 @@ namespace botserver
                 {
                     return fail("say needs a message");
                 }
+            }
+            else if (command.action == "cancel")
+            {
+                // Clears queued commands and stops the current long action in
+                // BotInstance::Enqueue.
             }
             else if (command.action != "unfollow")
             {

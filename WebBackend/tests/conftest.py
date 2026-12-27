@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from backend import plans  # noqa: E402
 from backend.config import Config  # noqa: E402
 from backend.main import create_app  # noqa: E402
 from backend.microsoft import (  # noqa: E402
@@ -100,6 +101,10 @@ class FakeBotServer:
     def __init__(self) -> None:
         self.connected = True
         self.features = {"botcraft-auth", "low-health-disconnect"}
+        self.mc_version = "26.2"
+        self.capabilities = {
+            kind: plans.capabilities_for(kind) for kind in plans.KINDS
+        }
         self.snapshot: dict[str, dict] = {}
         self.requests: list[tuple[str, str, dict]] = []
         self.fail_next: str | None = None
@@ -121,6 +126,8 @@ class FakeBotServer:
             self.snapshot[bot_id] = {
                 "bot_id": bot_id,
                 "kind": data["kind"],
+                "mc_version": self.mc_version,
+                "capabilities": plans.capabilities_for(data["kind"]),
                 "host": data["host"],
                 "port": data["port"],
                 "state": "connecting",

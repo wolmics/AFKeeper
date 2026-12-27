@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS bots (
     user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     kind         TEXT NOT NULL,
+    mc_version   TEXT,
     host         TEXT NOT NULL,
     port         INTEGER NOT NULL,
     low_health_disconnect REAL NOT NULL DEFAULT 0,
@@ -264,6 +265,23 @@ def _migrate_v3(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v4(connection: sqlite3.Connection) -> None:
+    """Step 4: canonical bot kinds and the Minecraft version per bot.
+
+    AFK becomes CONNECTION (light client) and ACTIVE becomes SMART (full
+    client). Older rows are rewritten in place; the API still accepts the old
+    names as input aliases.
+    """
+    if "mc_version" not in _columns(connection, "bots"):
+        connection.execute("ALTER TABLE bots ADD COLUMN mc_version TEXT")
+    connection.execute(
+        "UPDATE bots SET kind = 'CONNECTION' WHERE UPPER(kind) = 'AFK'"
+    )
+    connection.execute(
+        "UPDATE bots SET kind = 'SMART' WHERE UPPER(kind) = 'ACTIVE'"
+    )
+
+
 class Database:
     def __init__(self, path: str) -> None:
         self.path = str(Path(path))
@@ -286,6 +304,7 @@ class Database:
                     _migrate_v1(connection)
                     _migrate_v2(connection)
                     _migrate_v3(connection)
+                    _migrate_v4(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
@@ -293,12 +312,20 @@ class Database:
                 elif version == 2:
                     _migrate_v2(connection)
                     _migrate_v3(connection)
+                    _migrate_v4(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
                     )
                 elif version == 3:
                     _migrate_v3(connection)
+                    _migrate_v4(connection)
+                    connection.execute(
+                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                        (str(SCHEMA_VERSION),),
+                    )
+                elif version == 4:
+                    _migrate_v4(connection)
                     connection.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),

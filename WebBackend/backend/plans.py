@@ -5,8 +5,11 @@
 
 A user has one preset plus three effective limits stored on the user row:
 max_accounts, max_bots and max_smart_bots. Presets are starting points; an
-admin can override any limit. Smart bots are stored as ACTIVE until the bot
-kind split step.
+admin can override any limit.
+
+Bots have one of two kinds: CONNECTION (light connection-only client) or SMART
+(full client with commands). The old AFK/ACTIVE names are accepted as input
+aliases and are stored in their canonical form.
 """
 
 from __future__ import annotations
@@ -17,7 +20,37 @@ from typing import Any
 from .errors import ServiceError
 
 MAX_LIMIT = 1000
-COMMANDS = ("follow", "unfollow", "goto", "say")
+
+KIND_CONNECTION = "CONNECTION"
+KIND_SMART = "SMART"
+KINDS = (KIND_CONNECTION, KIND_SMART)
+KIND_ALIASES = {"AFK": KIND_CONNECTION, "ACTIVE": KIND_SMART}
+
+COMMANDS = ("follow", "unfollow", "goto", "say", "cancel")
+
+# Capabilities per kind. These match what BotServer reports in its sync and
+# bot info messages; they are the fallback for bots not yet listed by a sync
+# and for older bot servers.
+CAPABILITIES: dict[str, tuple[str, ...]] = {
+    KIND_CONNECTION: (
+        "auto-respawn", "chat-read", "low-health-disconnect", "reconnect",
+    ),
+    KIND_SMART: (
+        "auto-respawn", "cancel", "chat-read", "chat-send", "commands",
+        "follow", "goto", "low-health-disconnect", "reconnect", "say", "unfollow",
+    ),
+}
+
+
+def normalize_kind(value: str) -> str | None:
+    """Return the canonical kind, or None for an unknown name."""
+    kind = (value or "").strip().upper()
+    kind = KIND_ALIASES.get(kind, kind)
+    return kind if kind in KINDS else None
+
+
+def capabilities_for(kind: str) -> list[str]:
+    return list(CAPABILITIES.get(normalize_kind(kind) or KIND_CONNECTION, CAPABILITIES[KIND_CONNECTION]))
 
 
 @dataclass(frozen=True)
@@ -116,7 +149,7 @@ def plan_for(user: Any) -> Plan:
         max_accounts=max(0, int(getattr(user, "max_accounts", 0) or 0)),
         max_bots=max(0, int(getattr(user, "max_bots", 0) or 0)),
         max_smart_bots=smart,
-        allowed_kinds=("AFK", "ACTIVE") if smart_enabled else ("AFK",),
+        allowed_kinds=KINDS if smart_enabled else (KIND_CONNECTION,),
         can_send_commands=smart_enabled,
         can_view_chat=True,
         low_health_disconnect=True,

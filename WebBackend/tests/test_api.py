@@ -149,17 +149,20 @@ def test_bot_lifecycle_and_ownership(client, fake_botserver):
             "account_id": account_id,
             "host": "mc.example.com",
             "port": 25565,
-            "kind": "ACTIVE",
+            "kind": "SMART",
         },
         headers={"Origin": "http://frontend.test"},
     )
     assert created.status_code == 201, created.text
     bot = created.json()
     assert bot["state"] in {"starting", "connecting"}
-    assert bot["kind"] == "ACTIVE"
+    assert bot["kind"] == "SMART"
+    assert bot["mc_version"] == "26.2"
+    assert {"cancel", "commands", "chat-read"} <= set(bot["capabilities"])
 
     start_call = fake_botserver.requests[-1]
     assert start_call[0] == "bot.start"
+    assert start_call[2]["kind"] == "SMART"
     assert start_call[2]["auth"]["token"].startswith("mc:")
 
     # Same account, second bot: rejected before it reaches BotServer.
@@ -170,7 +173,7 @@ def test_bot_lifecycle_and_ownership(client, fake_botserver):
     )
     assert duplicate.status_code == 409
 
-    # A command goes through for ACTIVE bots ...
+    # Commands go through for SMART bots, including cancel.
     goto = client.post(
         f"/api/bots/{bot['bot_id']}/commands",
         json={"action": "goto", "x": 1, "y": 64, "z": -3},
@@ -178,6 +181,13 @@ def test_bot_lifecycle_and_ownership(client, fake_botserver):
     )
     assert goto.status_code == 204
     assert fake_botserver.requests[-1][2] == {"action": "goto", "x": 1.0, "y": 64.0, "z": -3.0}
+    cancel = client.post(
+        f"/api/bots/{bot['bot_id']}/commands",
+        json={"action": "cancel"},
+        headers={"Origin": "http://frontend.test"},
+    )
+    assert cancel.status_code == 204
+    assert fake_botserver.requests[-1][2] == {"action": "cancel"}
 
     bad = client.post(
         f"/api/bots/{bot['bot_id']}/commands",
@@ -202,7 +212,7 @@ def test_bot_lifecycle_and_ownership(client, fake_botserver):
     assert fake_botserver.snapshot == {}
 
 
-def test_afk_bot_rejects_commands(client):
+def test_connection_bot_rejects_commands_with_legacy_alias(client):
     login(client, "code-alice")
     account_id = client.get("/api/accounts").json()[0]["id"]
     bot = client.post(
@@ -210,6 +220,7 @@ def test_afk_bot_rejects_commands(client):
         json={"account_id": account_id, "host": "mc.example.com", "kind": "AFK"},
         headers={"Origin": "http://frontend.test"},
     ).json()
+    assert bot["kind"] == "CONNECTION"
 
     response = client.post(
         f"/api/bots/{bot['bot_id']}/commands",
@@ -217,12 +228,65 @@ def test_afk_bot_rejects_commands(client):
         headers={"Origin": "http://frontend.test"},
     )
     assert response.status_code == 409
+    assert "CONNECTION" in response.json()["message"]
+
+
+def test_bot_kinds_aliases_capabilities_and_invalid_kind(client, fake_botserver):
+    login(client, "code-alice")
+    account_id = client.get("/api/accounts").json()[0]["id"]
+    headers = {"Origin": "http://frontend.test"}
+
+    health = client.get("/api/health").json()
+    assert health["bot_server"]["mc_version"] == "26.2"
+    assert "cancel" in health["bot_server"]["capabilities"]
+
+    connection = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "CONNECTION"},
+        headers=headers,
+    )
+    assert connection.status_code == 201, connection.text
+    connection_bot = connection.json()
+    assert connection_bot["kind"] == "CONNECTION"
+    assert connection_bot["mc_version"] == "26.2"
+    assert "chat-read" in connection_bot["capabilities"]
+    assert "commands" not in connection_bot["capabilities"]
+    assert fake_botserver.requests[-1][2]["kind"] == "CONNECTION"
+    rejected = client.post(
+        f"/api/bots/{connection_bot['bot_id']}/commands",
+        json={"action": "cancel"},
+        headers=headers,
+    )
+    assert rejected.status_code == 409
+    assert "CONNECTION" in rejected.json()["message"]
+    assert client.delete(f"/api/bots/{connection_bot['bot_id']}", headers=headers).status_code == 204
+
+    alias = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "active"},
+        headers=headers,
+    )
+    assert alias.status_code == 201, alias.text
+    smart_bot = alias.json()
+    assert smart_bot["kind"] == "SMART"
+    assert fake_botserver.requests[-1][2]["kind"] == "SMART"
+    assert {"cancel", "commands"} <= set(smart_bot["capabilities"])
+    assert client.delete(f"/api/bots/{smart_bot['bot_id']}", headers=headers).status_code == 204
+
+    invalid = client.post(
+        "/api/bots",
+        json={"account_id": account_id, "host": "mc.example.com", "kind": "TURBO"},
+        headers=headers,
+    )
+    assert invalid.status_code == 400
+    assert "CONNECTION or SMART" in invalid.json()["message"]
+    assert client.get("/api/bots").json() == []
 
 
 def test_botserver_rejection_is_reported(client, fake_botserver):
     login(client, "code-alice")
     account_id = client.get("/api/accounts").json()[0]["id"]
-    fake_botserver.fail_next = "kind must be AFK or ACTIVE"
+    fake_botserver.fail_next = "kind must be CONNECTION or SMART"
 
     response = client.post(
         "/api/bots",

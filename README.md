@@ -19,8 +19,13 @@ licensed under the [GNU GPL v3](LICENSE).
 - **Presets and limits.** Starter, Standard and Full presets, plus per-user
   limits for linked accounts, total bots and Smart bots. Limits are enforced on
   account linking, bot start, Smart commands and automatic restore.
-- **Two bot kinds.** `AFK` keeps an account online. `ACTIVE` (called Smart in
-  the website) also accepts `follow`, `unfollow`, `goto` and `say`.
+- **Two bot kinds.** `CONNECTION` is a light client that only keeps the account
+  online and reads chat (no world, physics or pathfinding). `SMART` is the full
+  Botcraft client and accepts `follow`, `unfollow`, `goto`, `say` and `cancel`.
+  The old names `AFK` and `ACTIVE` still work as aliases.
+- **Reported version and capabilities.** BotServer reports its Minecraft
+  version (`26.2` today) and the capabilities of each bot kind. Bots carry that
+  version in the API and database.
 - **Safety stops.** Each bot can disconnect for good when its health drops to a
   set value. Bots reconnect after a disconnect.
 - **Live view.** Start and stop bots, read chat, send commands, link Minecraft

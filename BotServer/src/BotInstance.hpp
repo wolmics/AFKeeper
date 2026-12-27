@@ -12,10 +12,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace botserver
 {
-    class BotClient;
+    class ConnectionBotClient;
+    class SmartBotClient;
 
     enum class AuthKind
     {
@@ -27,7 +29,7 @@ namespace botserver
     struct BotConfig
     {
         std::string id;
-        std::string kind;          // "AFK" or "ACTIVE"
+        std::string kind;          // "CONNECTION" (light) or "SMART" (full)
         std::string host;
         unsigned short port = 25565;
         AuthKind auth_kind = AuthKind::Offline;
@@ -38,7 +40,7 @@ namespace botserver
 
     struct BotCommand
     {
-        std::string action;        // follow | unfollow | goto | say
+        std::string action;        // cancel | follow | goto | say | unfollow
         std::string player;        // follow
         std::string message;       // say
         double x = 0.0;
@@ -53,11 +55,36 @@ namespace botserver
         std::string error;
         std::string name;
         float health = 0.0f;
+        bool has_health = false;
         double x = 0.0;
         double y = 0.0;
         double z = 0.0;
         bool has_position = false;
         bool following = false;
+    };
+
+    /// Minecraft version this BotServer was compiled for.
+    std::string McVersion();
+
+    /// Capabilities a client kind reports to the manager.
+    std::vector<std::string> CapabilitiesForKind(const std::string& kind);
+
+    /// Common view on a Botcraft client. The bot thread is the only caller;
+    /// packet hooks fill the state under the client's own mutex.
+    class BotClientOps
+    {
+    public:
+        virtual ~BotClientOps() = default;
+
+        virtual void Connect(const std::string& address, AuthKind auth_kind, const std::string& auth_value) = 0;
+        virtual void Disconnect() = 0;
+        virtual bool IsInPlay() const = 0;
+        virtual bool ShouldBeClosed() const = 0;
+        virtual std::string KickReason() const = 0;
+        virtual std::string Name() const = 0;
+        virtual bool Health(float& health) const = 0;
+        virtual bool Position(double& x, double& y, double& z) const = 0;
+        virtual void SendChatMessage(const std::string& message) = 0;
     };
 
     /// Owns one Botcraft client, its reconnect loop and its command queue.
@@ -83,13 +110,13 @@ namespace botserver
 
     private:
         void Run();
-        void RunAfk(BotClient& client);
-        void RunActive(BotClient& client);
+        void RunConnection(ConnectionBotClient& client);
+        void RunSmart(SmartBotClient& client);
 
-        void HandleCommand(BotClient& client, const BotCommand& command);
-        void FollowStep(BotClient& client);
-        void UpdateSnapshot(BotClient& client);
-        bool LowHealthReached(BotClient& client);
+        void HandleSmartCommand(SmartBotClient& client, const BotCommand& command);
+        void FollowStep(SmartBotClient& client);
+        void UpdateSnapshot(BotClientOps& client);
+        bool LowHealthReached(const BotClientOps& client);
         bool NextCommand(BotCommand& command, std::chrono::milliseconds timeout);
 
         void SetState(const std::string& state, const std::string& error);
@@ -114,5 +141,8 @@ namespace botserver
         std::atomic<bool> following_{ false };
         bool low_health_stop_ = false;
         std::string stop_reason_;
+
+        // Shared with SmartBotClient::Yield on the behaviour thread.
+        std::atomic<bool> cancel_requested_{ false };
     };
 } // namespace botserver

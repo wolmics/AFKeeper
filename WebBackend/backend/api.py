@@ -223,12 +223,13 @@ class BotStartIn(BaseModel):
     account_id: str = Field(min_length=1, max_length=64)
     host: str = Field(min_length=1, max_length=253)
     port: int = Field(default=25565, ge=1, le=65535)
-    kind: Literal["AFK", "ACTIVE"] = "AFK"
+    # CONNECTION or SMART; AFK and ACTIVE are accepted as legacy aliases.
+    kind: str = Field(default="CONNECTION", min_length=1, max_length=20)
     low_health_disconnect: float = Field(default=0.0, ge=0.0, le=20.0)
 
 
 class CommandIn(BaseModel):
-    action: Literal["follow", "unfollow", "goto", "say"]
+    action: Literal["follow", "unfollow", "goto", "say", "cancel"]
     player: str | None = Field(default=None, max_length=32)
     x: float | None = None
     y: float | None = None
@@ -240,6 +241,8 @@ class BotOut(BaseModel):
     bot_id: str
     account_id: str
     kind: str
+    mc_version: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
     host: str
     port: int
     state: str
@@ -351,7 +354,7 @@ def _me_out(service: BotService, user: users.User) -> MeOut:
         usage=UsageOut(
             accounts=len(rows),
             bots=len(bots),
-            smart_bots=sum(1 for bot in bots if bot["kind"] == "ACTIVE"),
+            smart_bots=sum(1 for bot in bots if bot["kind"] == plans.KIND_SMART),
         ),
         accounts=[_account_out(account) for account in rows],
     )
@@ -374,12 +377,25 @@ async def health(
     service: BotService = request.app.state.service
     client: BotServerClient | None = service.bots
     connected = bool(client and client.connected)
+    capabilities: list[str] = []
+    if connected and client is not None:
+        caps_by_kind = getattr(client, "capabilities", None)
+        if isinstance(caps_by_kind, dict):
+            capabilities = sorted({
+                str(item)
+                for caps in caps_by_kind.values()
+                if isinstance(caps, list)
+                for item in caps
+            })
     return {
         "status": "ok",
         "time": now(),
         "bot_server": {
             "connected": connected,
             "bots": len(client.snapshot) if connected and client else 0,
+            "mc_version": (getattr(client, "mc_version", "") or None)
+            if connected and client else None,
+            "capabilities": capabilities,
             "features": sorted(getattr(client, "features", set())) if client else [],
         },
         "demo_mode": config.demo_mode,

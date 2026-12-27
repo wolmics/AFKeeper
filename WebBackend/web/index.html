@@ -46,8 +46,8 @@
           <p class="eyebrow-badge"><span class="pulse-dot"></span> Minecraft AFK clients · self-hosted</p>
           <h1>Keep your accounts online, <span>without the risk.</span></h1>
           <p class="lead">
-            Link Minecraft accounts with the sign-in built into Botcraft, run AFK clients,
-            watch chat and disconnect before a bad situation costs you a death.
+            Link Minecraft accounts with the sign-in built into Botcraft, run light Connection
+            clients or full Smart bots, watch chat and disconnect before a bad situation costs you a death.
           </p>
           <div class="hero-cta">
             <a class="btn primary" href="#auth-card">Get started</a>
@@ -68,7 +68,7 @@
             </div>
             <pre class="terminal-body"><span class="t-dim">$</span> <span class="t-cmd">afkeeper status</span>
 <span class="t-key">BotServer</span>   wss://botserver:8765        <span class="t-ok">connected</span>
-<span class="t-key">Clients</span>     2 online · AFK              <span class="t-ok">health 18.4 / 20</span>
+<span class="t-key">Clients</span>     2 online · Connection       <span class="t-ok">health 18.4 / 20</span>
 <span class="t-key">Chat</span>        4 new messages              <span class="t-ok">watching</span>
 <span class="t-key">Low health</span>  disconnect at ≤ 6 hp       <span class="t-warn">armed</span>
 <span class="t-key">Plans</span>       Starter 3 · Standard 6 · Full 10  enforced
@@ -160,7 +160,7 @@
             </div>
             <ul>
               <li>Up to 3 linked accounts</li>
-              <li>Up to 3 AFK bots</li>
+              <li>Up to 3 Connection bots</li>
               <li>Low-health disconnect</li>
               <li>Read-only chat</li>
             </ul>
@@ -211,14 +211,14 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7-4.4-7-9.5A4 4 0 0 1 12 7.6 4 4 0 0 1 19 10.5C19 15.6 12 20 12 20Z"/><path d="M8 12h2l1-2 2 4 1-2h2"/></svg>
             </span>
             <h3>Low-health disconnect</h3>
-            <p>Set a health threshold per client. It disconnects and stays offline instead of dying, for AFK and ACTIVE clients.</p>
+            <p>Set a health threshold per client. It disconnects and stays offline instead of dying, for Connection and Smart clients.</p>
           </article>
           <article class="feature">
             <span class="icon-tile amber">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/></svg>
             </span>
             <h3>Live chat and commands</h3>
-            <p>Read chat over server-sent events. Smart bots accept follow, unfollow, goto and say commands when your plan has a Smart bot slot.</p>
+            <p>Read chat over server-sent events. Smart bots accept follow, unfollow, goto, say and cancel commands when your plan has a Smart bot slot.</p>
           </article>
           <article class="feature">
             <span class="icon-tile purple">
@@ -275,8 +275,8 @@
               </div>
               <label>Client type
                 <select id="start-kind">
-                  <option value="AFK">AFK — keep online</option>
-                  <option value="ACTIVE">ACTIVE (Smart) — accepts commands</option>
+                  <option value="CONNECTION">Connection — light, keeps the account online</option>
+                  <option value="SMART">Smart — full client, accepts commands</option>
                 </select>
               </label>
               <label>Disconnect at health
@@ -355,6 +355,7 @@
                   <option value="unfollow">unfollow</option>
                   <option value="goto">goto</option>
                   <option value="say">say</option>
+                  <option value="cancel">cancel</option>
                 </select>
               </label>
               <label class="cmd-field" data-for="follow">Player <input id="follow-player" maxlength="32"></label>
@@ -368,7 +369,7 @@
               <p id="command-hint" class="hint"></p>
             </form>
             <div id="readonly-commands" class="notice hidden">
-              Your plan does not include Smart bots: you can watch chat, but follow/goto/say
+              Your plan does not include Smart bots: you can watch chat, but follow/goto/say/cancel
               need at least one Smart bot slot. An admin can raise your limit.
             </div>
           </div>

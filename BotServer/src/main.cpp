@@ -183,7 +183,7 @@ int main(int argc, char* argv[])
         std::thread io_thread([&io]() { io.run(); });
 
         std::cout << "BotServer listening on " << (server.TlsEnabled() ? "wss://" : "ws://")
-            << options.bind_address << ":" << options.port << " (protocol 2"
+            << options.bind_address << ":" << options.port << " (protocol 3, MC " << botserver::McVersion()
             << (options.botcraft_auth ? ", Botcraft sign-in enabled" : "") << ")\n";
         if (options.token.empty())
         {

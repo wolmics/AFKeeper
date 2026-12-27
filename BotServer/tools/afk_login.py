@@ -247,7 +247,7 @@ async def run_bot(args, mc_token, name):
             "type": "bot.start",
             "bot_id": bot_id,
             "data": {
-                "kind": "AFK",
+                "kind": "CONNECTION",
                 "host": args.host,
                 "port": args.port,
                 "auth": {"token": mc_token},

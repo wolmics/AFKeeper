@@ -62,7 +62,10 @@ target_include_directories(BotServer PRIVATE
     ${BOTCRAFT_DIR}/3rdparty/asio/asio/include
 )
 
-target_compile_definitions(BotServer PRIVATE ASIO_STANDALONE)
+target_compile_definitions(BotServer PRIVATE
+    ASIO_STANDALONE
+    BOTCRAFT_MC_VERSION="${BOTCRAFT_GAME_VERSION}"
+)
 
 # Authentifier's class layout depends on this private Botcraft define.
 if (BOTCRAFT_ENCRYPTION)

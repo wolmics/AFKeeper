@@ -4,7 +4,7 @@
 """Authenticated WebSocket client for BotServer.
 
 BotServer is the only component that holds Minecraft game state. This client
-speaks protocol version 1, correlates request/reply pairs by id, keeps a
+speaks protocol version 3, correlates request/reply pairs by id, keeps a
 last-known snapshot of every bot and forwards events to the service.
 
 Transport rules are enforced here, not left to configuration comments: a
@@ -68,6 +68,8 @@ class BotServerClient:
         self._closing = False
         self.snapshot: dict[str, dict] = {}
         self.features: set[str] = set()
+        self.mc_version: str = ""
+        self.capabilities: dict[str, list[str]] = {}
         self.connected = False
 
     # -- lifecycle ---------------------------------------------------------
@@ -184,10 +186,7 @@ class BotServerClient:
 
                     self.connected = True
                     delay = 1.0
-                    self.features = set(first.get("features", []))
-                    self.snapshot = {
-                        bot["bot_id"]: bot for bot in first.get("bots", []) if "bot_id" in bot
-                    }
+                    self._apply_sync(first)
                     self._ready.set()
                     log.info("connected to bot server %s (%d bots)", self._url, len(self.snapshot))
                     if self._on_sync is not None:
@@ -208,6 +207,8 @@ class BotServerClient:
                 self._ready.clear()
                 self._ws = None
                 self.features = set()
+                self.mc_version = ""
+                self.capabilities = {}
                 self._fail_pending("bot server connection lost")
                 self.snapshot = {}
 
@@ -215,6 +216,24 @@ class BotServerClient:
                 break
             await asyncio.sleep(delay + random.uniform(0, delay / 4))
             delay = min(delay * 2, 30.0)
+
+    def _apply_sync(self, message: dict) -> None:
+        self.features = set(message.get("features", []))
+        self.mc_version = str(message.get("mc_version") or "")
+        raw_capabilities = message.get("capabilities")
+        if isinstance(raw_capabilities, dict):
+            self.capabilities = {
+                str(kind): [str(item) for item in caps if isinstance(item, str)]
+                for kind, caps in raw_capabilities.items()
+                if isinstance(caps, list)
+            }
+        else:
+            self.capabilities = {}
+        self.snapshot = {
+            bot["bot_id"]: bot
+            for bot in message.get("bots", [])
+            if isinstance(bot, dict) and "bot_id" in bot
+        }
 
     async def _handle(self, raw: str | bytes) -> None:
         try:
@@ -243,10 +262,7 @@ class BotServerClient:
 
         bot_id = message.get("bot_id")
         if message_type == "sync":
-            self.features = set(message.get("features", []))
-            self.snapshot = {
-                bot["bot_id"]: bot for bot in message.get("bots", []) if "bot_id" in bot
-            }
+            self._apply_sync(message)
             if self._on_sync is not None:
                 await self._on_sync(dict(self.snapshot))
             return

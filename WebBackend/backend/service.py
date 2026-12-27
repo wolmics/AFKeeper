@@ -42,15 +42,21 @@ AUTH_ERROR_HINTS = (
     "expired",
 )
 
-SUPPORTED_COMMANDS = {"follow", "unfollow", "goto", "say"}
+SUPPORTED_COMMANDS = set(plans.COMMANDS)
 
 
 def _as_bot(row: sqlite3.Row, live: dict[str, dict]) -> dict[str, Any]:
     current = live.get(row["bot_id"], {})
+    kind = plans.normalize_kind(str(row["kind"])) or str(row["kind"])
+    capabilities = current.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = plans.capabilities_for(kind)
     return {
         "bot_id": row["bot_id"],
         "account_id": row["account_id"],
-        "kind": row["kind"],
+        "kind": kind,
+        "mc_version": current.get("mc_version") or row["mc_version"] or None,
+        "capabilities": [str(item) for item in capabilities],
         "host": row["host"],
         "port": int(row["port"]),
         "state": current.get("state") or row["last_state"] or "starting",
@@ -68,6 +74,9 @@ def _validate_command(payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action", ""))
     if action not in SUPPORTED_COMMANDS:
         raise ServiceError(f"unknown action '{action}'")
+
+    if action == "cancel":
+        return {"action": action}
 
     if action == "follow":
         player = str(payload.get("player", "")).strip()
@@ -324,7 +333,15 @@ class BotService:
             ).fetchall()
 
         for row in rows:
-            if row["bot_id"] in snapshot:
+            live = snapshot.get(row["bot_id"])
+            if live is not None:
+                live_version = str(live.get("mc_version") or "")
+                if live_version and live_version != (row["mc_version"] or ""):
+                    with self.db.connect() as connection:
+                        connection.execute(
+                            "UPDATE bots SET mc_version = ? WHERE bot_id = ?",
+                            (live_version, row["bot_id"]),
+                        )
                 continue
             if now() - int(row["created_at"]) < 30:
                 continue  # still starting, the next sync will tell
@@ -349,6 +366,12 @@ class BotService:
                 asyncio.create_task(self._restore(dict(row)))
 
     # -- read --------------------------------------------------------------
+
+    def server_mc_version(self) -> str | None:
+        if self.bots is None:
+            return None
+        version = str(getattr(self.bots, "mc_version", "") or "")
+        return version or None
 
     def user_bots(self, user_id: str) -> list[dict]:
         with self.db.connect() as connection:
@@ -510,9 +533,9 @@ class BotService:
                 raise Conflict(
                     f"your plan allows at most {plan.max_bots} bots at the same time"
                 )
-            if kind == "ACTIVE":
+            if kind == plans.KIND_SMART:
                 smart = connection.execute(
-                    "SELECT COUNT(*) AS count FROM bots WHERE user_id = ? AND kind = 'ACTIVE' "
+                    "SELECT COUNT(*) AS count FROM bots WHERE user_id = ? AND kind = 'SMART' "
                     "AND stopped_at IS NULL",
                     (user.id,),
                 ).fetchone()
@@ -542,9 +565,10 @@ class BotService:
             raise Forbidden("this account is disabled; contact an admin")
 
         plan = plans.plan_for(user)
-        kind = kind.upper()
-        if kind not in {"AFK", "ACTIVE"}:
-            raise ServiceError("kind must be AFK or ACTIVE")
+        normalized = plans.normalize_kind(kind)
+        if normalized is None:
+            raise ServiceError("kind must be CONNECTION or SMART (legacy aliases AFK and ACTIVE are accepted)")
+        kind = normalized
         if kind not in plan.allowed_kinds:
             raise Forbidden(
                 "your plan does not include Smart bots; ask an admin to raise your Smart bot limit"
@@ -568,10 +592,10 @@ class BotService:
             bot_id = "bot_" + secrets.token_hex(8)
             with self.db.connect() as connection:
                 connection.execute(
-                    "INSERT INTO bots(bot_id, user_id, account_id, kind, host, port, "
-                    "low_health_disconnect, created_at, last_state) VALUES(?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO bots(bot_id, user_id, account_id, kind, mc_version, host, port, "
+                    "low_health_disconnect, created_at, last_state) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
-                        bot_id, user.id, account_id, kind, host, port,
+                        bot_id, user.id, account_id, kind, self.server_mc_version(), host, port,
                         low_health_disconnect, now(), "starting",
                     ),
                 )
@@ -639,8 +663,8 @@ class BotService:
             )
 
         row = self._bot_row(user.id, bot_id)
-        if str(row["kind"]) != "ACTIVE":
-            raise Conflict("AFK bots do not run commands; start an ACTIVE (Smart) bot instead")
+        if plans.normalize_kind(str(row["kind"])) != plans.KIND_SMART:
+            raise Conflict("CONNECTION bots do not run commands; start a SMART bot instead")
         if self.bots is None or not self.bots.connected:
             raise UpstreamError("the bot server is not connected")
         if bot_id not in self.bots.snapshot:
@@ -710,7 +734,7 @@ class BotService:
                 "(SELECT COUNT(*) FROM bots b WHERE b.user_id = u.id AND b.stopped_at IS NULL) "
                 "AS bot_count, "
                 "(SELECT COUNT(*) FROM bots b WHERE b.user_id = u.id AND b.stopped_at IS NULL "
-                "AND b.kind = 'ACTIVE') AS smart_bot_count, "
+                "AND b.kind = 'SMART') AS smart_bot_count, "
                 "EXISTS(SELECT 1 FROM user_tokens t WHERE t.user_id = u.id "
                 "AND t.purpose = 'reset' AND t.used_at IS NULL AND t.expires_at > ?) "
                 "AS reset_pending, "
@@ -754,11 +778,17 @@ class BotService:
         for bot_id, entry in live.items():
             if bot_id in known:
                 continue
+            kind = plans.normalize_kind(str(entry.get("kind") or "")) or str(entry.get("kind") or "?")
+            capabilities = entry.get("capabilities")
+            if not isinstance(capabilities, list):
+                capabilities = plans.capabilities_for(kind)
             running.append(
                 {
                     "bot_id": bot_id,
                     "account_id": "",
-                    "kind": entry.get("kind", "?"),
+                    "kind": kind,
+                    "mc_version": entry.get("mc_version") or self.server_mc_version(),
+                    "capabilities": [str(item) for item in capabilities],
                     "host": entry.get("host", "?"),
                     "port": int(entry.get("port") or 0),
                     "state": entry.get("state", "unknown"),
@@ -775,7 +805,7 @@ class BotService:
                 }
             )
             by_state[entry.get("state", "unknown")] = by_state.get(entry.get("state", "unknown"), 0) + 1
-            by_kind[entry.get("kind", "?")] = by_kind.get(entry.get("kind", "?"), 0) + 1
+            by_kind[kind] = by_kind.get(kind, 0) + 1
 
         user_list = []
         stats: dict[str, Any] = {
@@ -839,7 +869,13 @@ class BotService:
             "bot_server": {
                 "connected": bool(self.bots and self.bots.connected),
                 "bots": len(live),
+                "mc_version": self.server_mc_version(),
                 "features": sorted(getattr(self.bots, "features", set())) if self.bots else [],
+                "capabilities": {
+                    str(kind): [str(item) for item in caps]
+                    for kind, caps in (getattr(self.bots, "capabilities", {}) or {}).items()
+                    if isinstance(caps, list)
+                } if self.bots else {},
             },
             "users": user_list,
             "bots": running,
@@ -921,11 +957,12 @@ class BotService:
                 await self.bots.request("bot.stop", bot_id, timeout=60)
             except BotServerError:
                 pass
+            kind = plans.normalize_kind(str(row["kind"])) or str(row["kind"])
             reply = await self.bots.request(
                 "bot.start",
                 bot_id,
                 {
-                    "kind": row["kind"],
+                    "kind": kind,
                     "host": row["host"],
                     "port": row["port"],
                     "low_health_disconnect": float(row["low_health_disconnect"] or 0),
@@ -951,7 +988,7 @@ class BotService:
                 if user.status != "active":
                     raise ServiceError("the owner account is not active")
                 plan = plans.plan_for(user)
-                kind = str(row["kind"])
+                kind = plans.normalize_kind(str(row["kind"])) or str(row["kind"])
                 if kind not in plan.allowed_kinds:
                     raise ServiceError("the owner's plan does not include this client kind")
                 with self.db.connect() as connection:
@@ -962,10 +999,10 @@ class BotService:
                     ).fetchone()
                     if int(active["count"]) >= plan.max_bots:
                         raise ServiceError("the owner's bot limit is already reached")
-                    if kind == "ACTIVE":
+                    if kind == plans.KIND_SMART:
                         smart = connection.execute(
                             "SELECT COUNT(*) AS count FROM bots WHERE user_id = ? "
-                            "AND kind = 'ACTIVE' AND stopped_at IS NULL",
+                            "AND kind = 'SMART' AND stopped_at IS NULL",
                             (row["user_id"],),
                         ).fetchone()
                         if int(smart["count"]) >= plan.max_smart_bots:
@@ -990,8 +1027,8 @@ class BotService:
                 with self.db.connect() as connection:
                     connection.execute(
                         "UPDATE bots SET stopped_at = NULL, last_state = 'starting', "
-                        "last_error = NULL WHERE bot_id = ?",
-                        (row["bot_id"],),
+                        "last_error = NULL, mc_version = COALESCE(?, mc_version) WHERE bot_id = ?",
+                        (self.server_mc_version(), row["bot_id"]),
                     )
                 self._owners[row["bot_id"]] = row["user_id"]
                 self._state_since[row["bot_id"]] = time.monotonic()
