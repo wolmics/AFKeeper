@@ -618,7 +618,11 @@ async def auth_poll(
 ) -> AuthStartOut:
     if config.demo_mode or not config.microsoft_configured:
         raise NotFound("not found")
-    result = await auth.poll(flow_id, _session_user(request))
+    result = await auth.poll(
+        flow_id,
+        _session_user(request),
+        request.cookies.get(MS_BINDER_COOKIE, ""),
+    )
     if result.login_user_id:
         with service.db.connect() as connection:
             session_token = _create_session(
@@ -626,6 +630,8 @@ async def auth_poll(
             )
         _session_cookie(response, session_token, config)
         log.info("Microsoft sign-in completed for %s", result.login_user_id)
+    if result.flow["status"] in {"complete", "error", "expired", "cancelled"}:
+        _clear_cookie(response, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
     return AuthStartOut(**result.flow)
 
 
@@ -639,7 +645,11 @@ async def auth_cancel(
 ) -> Response:
     if config.demo_mode or not config.microsoft_configured:
         raise NotFound("not found")
-    auth.cancel(flow_id, _session_user(request))
+    auth.cancel(
+        flow_id,
+        _session_user(request),
+        request.cookies.get(MS_BINDER_COOKIE, ""),
+    )
     response = Response(status_code=204)
     _clear_cookie(response, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
     return response

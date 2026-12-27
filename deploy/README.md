@@ -211,8 +211,8 @@ WantedBy=multi-user.target
   one active admin.
 - BotServer listens on wss:// with a private CA; port 8765 is not published to
   the internet. `BOTSERVER_CA_FILE` points at the CA certificate.
-- Back up `backend-data`, `botserver-data` and `botserver-certs` (or their
-  folders), and keep `TOKEN_ENCRYPTION_KEY` somewhere safe.
+- Back up `backend-data` and `botserver-certs` (or their folders), and keep
+  `TOKEN_ENCRYPTION_KEY` somewhere safe.
 - Users can change their own password in Settings; check that the change
   signs out other sessions.
 - Check the audit log in the Admin tab after admin changes.

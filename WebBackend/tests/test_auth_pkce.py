@@ -136,6 +136,9 @@ def test_pkce_start_hashes_state_encrypts_verifier_and_sets_binder_cookie(pkce_c
 
     done = complete_microsoft(pkce_client, flow, "code-alice")
     assert done["status"] == "complete"
+    assert pkce_client.app.state.microsoft.exchange_redirects == [
+        "http://testserver/api/auth/microsoft/callback"
+    ]
     row = rows(
         pkce_client,
         "SELECT * FROM ms_flows WHERE flow_id = ?",
@@ -172,6 +175,78 @@ def test_callback_without_the_binder_cookie_is_rejected(pkce_client):
     pkce_client.cookies.set("ms_oauth", binder, path="/api/auth/microsoft")
     done = complete_microsoft(pkce_client, flow, "code-alice")
     assert done["status"] == "complete"
+
+
+def test_callback_with_a_wrong_binder_cookie_is_rejected(pkce_client):
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    assert pkce_client.cookies.get("ms_oauth")
+    pkce_client.cookies.clear()
+    pkce_client.cookies.set("ms_oauth", "not-the-binder", path="/api/auth/microsoft")
+
+    response = callback(pkce_client, flow, "code-alice")
+    assert response.status_code == 303
+    assert response.headers["location"] == "http://frontend.test/?ms_auth_error=invalid"
+    assert pkce_client.get("/api/me").status_code == 401
+    row = rows(
+        pkce_client,
+        "SELECT * FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["status"] == "pending"
+    assert "exchange" not in pkce_client.app.state.microsoft.calls
+
+
+def test_pkce_verifier_is_bound_to_one_flow(pkce_client):
+    first = start_microsoft(pkce_client, "login", "code-alice")
+    first_binder = pkce_client.cookies.get("ms_oauth")
+    second = start_microsoft(pkce_client, "login", "code-alice")
+    second_binder = pkce_client.cookies.get("ms_oauth")
+    assert first_binder and second_binder and first_binder != second_binder
+
+    # First flow's verifier no longer matches the second flow's challenge.
+    pkce_client.cookies.clear()
+    pkce_client.cookies.set("ms_oauth", first_binder, path="/api/auth/microsoft")
+    failed = callback(pkce_client, first, "code-alice")
+    assert failed.status_code == 303
+    assert f"ms_flow={first['flow_id']}" in failed.headers["location"]
+    assert pkce_client.get("/api/me").status_code == 401
+    assert pkce_client.get(
+        f"/api/auth/microsoft/{first['flow_id']}"
+    ).json()["status"] == "error"
+
+    pkce_client.cookies.clear()
+    pkce_client.cookies.set("ms_oauth", second_binder, path="/api/auth/microsoft")
+    done = complete_microsoft(pkce_client, second, "code-alice")
+    assert done["status"] == "complete"
+    assert pkce_client.get("/api/me").status_code == 200
+
+
+def test_cancel_deletes_only_pending_flows(pkce_client):
+    pending = start_microsoft(pkce_client, "login", "code-alice")
+    deleted = pkce_client.delete(
+        f"/api/auth/microsoft/{pending['flow_id']}", headers=ORIGIN
+    )
+    assert deleted.status_code == 204
+    assert rows(
+        pkce_client, "SELECT flow_id FROM ms_flows WHERE flow_id = ?", (pending["flow_id"],)
+    ) == []
+
+    flow = start_microsoft(pkce_client, "login", "code-alice")
+    connection = sqlite3.connect(pkce_client.app.state.config.db_path)
+    try:
+        connection.execute(
+            "UPDATE ms_flows SET status = 'processing' WHERE flow_id = ?",
+            (flow["flow_id"],),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    kept = pkce_client.delete(f"/api/auth/microsoft/{flow['flow_id']}", headers=ORIGIN)
+    assert kept.status_code == 204
+    row = rows(
+        pkce_client, "SELECT status FROM ms_flows WHERE flow_id = ?", (flow["flow_id"],)
+    )[0]
+    assert row["status"] == "processing"
 
 
 def test_callback_rejects_an_unknown_state(pkce_client):
@@ -317,7 +392,8 @@ def test_legacy_device_flow_encrypts_and_clears_the_device_code(legacy_client):
     assert flow["user_code"] == "TEST-CODE"
     assert flow["verification_uri"] == "https://www.microsoft.com/link"
     assert flow["authorization_url"] == ""
-    assert legacy_client.cookies.get("ms_oauth") is None
+    binder = legacy_client.cookies.get("ms_oauth")
+    assert binder
 
     row = rows(
         legacy_client,
@@ -325,7 +401,7 @@ def test_legacy_device_flow_encrypts_and_clears_the_device_code(legacy_client):
         (flow["flow_id"],),
     )[0]
     assert row["auth_mode"] == "device"
-    assert row["state_hash"] is None and row["binder_hash"] is None
+    assert row["state_hash"] is None and row["binder_hash"] == token_hash(binder)
     assert b"dev:code-alice" not in bytes(row["flow_secret"])
     box = SecretBox(legacy_client.app.state.config.encryption_key)
     assert box.unseal(row["flow_secret"], "ms_flow:" + flow["flow_id"]) == "dev:code-alice"
@@ -334,6 +410,7 @@ def test_legacy_device_flow_encrypts_and_clears_the_device_code(legacy_client):
     assert done.status_code == 200, done.text
     assert done.json()["status"] == "complete"
     assert done.json()["auth_mode"] == "device"
+    assert legacy_client.cookies.get("ms_oauth") is None
     row = rows(
         legacy_client,
         "SELECT * FROM ms_flows WHERE flow_id = ?",
@@ -351,6 +428,33 @@ def test_legacy_device_flow_encrypts_and_clears_the_device_code(legacy_client):
     me = legacy_client.get("/api/me").json()
     assert {account["mc_name"] for account in me["accounts"]} == {"Alice", "Bob"}
     assert {account["auth_source"] for account in me["accounts"]} == {"v1"}
+
+
+def test_legacy_device_poll_and_cancel_require_the_starting_browser(legacy_client):
+    flow = start_microsoft(legacy_client, "login", "code-alice")
+    assert legacy_client.cookies.get("ms_oauth")
+
+    other = TestClient(legacy_client.app)
+    try:
+        blocked = other.get(f"/api/auth/microsoft/{flow['flow_id']}")
+        assert blocked.status_code == 404
+        assert other.cookies.get("bs_session") is None
+        assert other.delete(
+            f"/api/auth/microsoft/{flow['flow_id']}", headers=ORIGIN
+        ).status_code == 404
+    finally:
+        other.close()
+    assert legacy_client.get("/api/me").status_code == 401
+    row = rows(
+        legacy_client,
+        "SELECT status FROM ms_flows WHERE flow_id = ?",
+        (flow["flow_id"],),
+    )[0]
+    assert row["status"] == "pending"
+
+    done = legacy_client.get(f"/api/auth/microsoft/{flow['flow_id']}")
+    assert done.json()["status"] == "complete"
+    assert legacy_client.get("/api/me").status_code == 200
 
 
 def test_legacy_device_poll_is_throttled_and_stays_pending(legacy_client):
@@ -411,7 +515,7 @@ def test_exchange_code_posts_the_verifier_and_client_secret():
         assert body["code"] == ["the-code"]
         assert body["code_verifier"] == ["v" * 50]
         assert body["redirect_uri"] == [
-            "https://bots.example.com/api/auth/microsoft/callback"
+            "https://stored.example.com/api/auth/microsoft/callback"
         ]
         assert body["client_id"] == ["approved-client"]
         assert body["client_secret"] == ["secret-value"]
@@ -421,7 +525,12 @@ def test_exchange_code_posts_the_verifier_and_client_secret():
 
     auth = make_auth(handler)
     try:
-        token = asyncio.run(auth.exchange_code("the-code", "v" * 50))
+        token = asyncio.run(
+            auth.exchange_code(
+                "the-code", "v" * 50,
+                "https://stored.example.com/api/auth/microsoft/callback",
+            )
+        )
     finally:
         asyncio.run(auth.aclose())
     assert token.access_token == "msa"

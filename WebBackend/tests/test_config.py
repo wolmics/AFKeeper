@@ -193,3 +193,26 @@ def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
             encryption_key=key,
             botserver_token="s",
         ))
+
+    # Production requires HTTPS for the legacy device-code fallback too.
+    with pytest.raises(ConfigError, match="https"):
+        validate(Config(
+            env="production",
+            public_url="http://bots.example.com",
+            cookie_secure=False,
+            admin_setup_token="tok",
+            ms_allow_botcraft_client_id=True,
+            microsoft_signin=True,
+            encryption_key=key,
+            botserver_token="s",
+        ))
+    validate(Config(
+        env="production",
+        public_url="https://bots.example.com",
+        cookie_secure=True,
+        admin_setup_token="tok",
+        ms_allow_botcraft_client_id=True,
+        microsoft_signin=True,
+        encryption_key=key,
+        botserver_token="s",
+    ))

@@ -44,13 +44,14 @@ class FakeMicrosoft:
         self.refresh_sources: list[str] = []
         # Which test identity the next flow signs in as.
         self.identity = "code-alice"
-        self.challenges: set[str] = set()
+        self.challenges: dict[str, str] = {}
+        self.exchange_redirects: list[str | None] = []
 
     def build_authorization_url(
         self, *, state: str, code_challenge: str, redirect_uri: str
     ) -> str:
         self.calls.append("authorize")
-        self.challenges.add(code_challenge)
+        self.challenges[self.identity] = code_challenge
         return "https://login.microsoftonline.example/authorize?" + urlencode({
             "client_id": "test-client-id",
             "state": state,
@@ -59,10 +60,13 @@ class FakeMicrosoft:
             "redirect_uri": redirect_uri,
         })
 
-    async def exchange_code(self, code: str, code_verifier: str) -> MsaToken:
+    async def exchange_code(
+        self, code: str, code_verifier: str, redirect_uri: str | None = None
+    ) -> MsaToken:
         self.calls.append("exchange")
+        self.exchange_redirects.append(redirect_uri)
         identity = code.removeprefix("code:")
-        if pkce_challenge(code_verifier) not in self.challenges:
+        if self.challenges.get(identity) != pkce_challenge(code_verifier):
             raise AuthError("PKCE verification failed")
         if identity not in PROFILES:
             raise AuthError("unknown test authorization code")

@@ -322,4 +322,13 @@ internet exposure.
     `low-health-disconnect` only, `auth.start`/`auth.cancel` rejected,
     `profile` auth rejected, offline start/stop). Docker, GitHub CI and a live
     Microsoft/Minecraft sign-in were not run here.
+  - Review fixes: the legacy device-code flow is bound to the starting browser
+    with the same `ms_oauth` binder cookie (poll and cancel require it; a
+    cross-browser poll cannot get a session), cancel deletes pending flows
+    only, the PKCE code exchange uses the redirect URI stored on the flow,
+    production requires https for Microsoft auth in legacy mode too, the
+    frontend keeps its refresh loop after a PKCE return, and dead compat/template
+    text is removed. Tests now cover wrong binder, cross-browser device poll,
+    per-flow PKCE verifier binding, pending-only cancel and legacy production
+    HTTPS: 103 backend tests pass.
   - Not done yet: steps 6-10.

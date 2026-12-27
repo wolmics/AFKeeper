@@ -253,6 +253,11 @@ def validate(config: Config) -> None:
                 "ADMIN_SETUP_TOKEN is not set with APP_ENV=production: "
                 "set a random secret so only you can create the first admin"
             )
+        if config.microsoft_configured and not config.public_url.startswith("https://"):
+            raise ConfigError(
+                "Microsoft sign-in needs PUBLIC_URL with https:// when "
+                "APP_ENV=production, in both PKCE and legacy device-code modes"
+            )
 
     if config.demo_mode:
         if config.env == "production":

@@ -53,7 +53,6 @@ class Account:
     mc_uuid: str
     mc_name: str
     token_source: str
-    auth_profile: str
     mc_token_expires_at: int
     reauth_required: bool
     reauth_reason: str
@@ -68,7 +67,6 @@ def _account_from_row(row: sqlite3.Row) -> Account:
         mc_uuid=row["mc_uuid"],
         mc_name=row["mc_name"],
         token_source=row["token_source"],
-        auth_profile=row["auth_profile"] or "",
         mc_token_expires_at=int(row["mc_token_expires_at"] or 0),
         reauth_required=bool(row["reauth_required"]),
         reauth_reason=row["reauth_reason"] or "",

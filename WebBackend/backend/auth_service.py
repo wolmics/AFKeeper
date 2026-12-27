@@ -13,8 +13,9 @@ Two modes are supported:
 * ``device`` (legacy private fallback): Botcraft's public app with a device
   code. The device code is encrypted at rest and polled server-side.
 
-Both modes hand the Microsoft tokens to `accounts` for the Xbox -> Minecraft
-exchange and atomic encrypted storage.
+Both modes set the HTTP-only binder cookie, and only the browser that started
+a flow can complete it or poll its status. Both hand the Microsoft tokens to
+`accounts` for the Xbox -> Minecraft exchange and atomic encrypted storage.
 """
 
 from __future__ import annotations
@@ -180,12 +181,12 @@ class AuthService:
                 raise Conflict(f"your plan allows at most {plan.max_accounts} linked accounts")
 
         flow_id = "msf_" + new_token(24)
+        binder = new_token(32)
         timestamp = now()
         expires_at = timestamp + self.config.ms_flow_ttl_s
 
         if auth_mode == "pkce":
             state = new_token(32)
-            binder = new_token(32)
             verifier = secrets.token_urlsafe(48)
             challenge = pkce_challenge(verifier)
             redirect_uri = self.config.ms_redirect
@@ -235,11 +236,12 @@ class AuthService:
             connection.execute(
                 "INSERT INTO ms_flows(flow_id, mode, auth_mode, user_id, state_hash, "
                 "binder_hash, flow_secret, interval_s, status, next_poll_at, created_at, "
-                "expires_at) VALUES (?, ?, 'device', ?, NULL, NULL, ?, ?, 'pending', 0, ?, ?)",
+                "expires_at) VALUES (?, ?, 'device', ?, NULL, ?, ?, ?, 'pending', 0, ?, ?)",
                 (
                     flow_id,
                     mode,
                     user.id if user else None,
+                    token_hash(binder),
                     self.box.seal(code.device_code, _flow_aad(flow_id)),
                     code.interval,
                     timestamp,
@@ -255,7 +257,7 @@ class AuthService:
                 message=code.message,
                 expires_in=code.expires_in,
             ),
-            "",
+            binder,
         )
 
     # -- shared completion -------------------------------------------------
@@ -354,7 +356,11 @@ class AuthService:
 
         try:
             verifier = self.box.unseal(row["flow_secret"], _flow_aad(flow_id))
-            msa = await self.microsoft.exchange_code(code, verifier)
+            msa = await self.microsoft.exchange_code(
+                code,
+                verifier,
+                redirect_uri=row["redirect_uri"] or self.config.ms_redirect,
+            )
         except AuthError as failure:
             self._finish(flow_id, "error", str(failure))
             return CallbackResult(flow_id=flow_id)
@@ -366,9 +372,20 @@ class AuthService:
 
     # -- polling (legacy device flow) --------------------------------------
 
-    async def poll(self, flow_id: str, user: users.User | None) -> PollResult:
+    def _binder_ok(self, row: sqlite3.Row, binder: str) -> bool:
+        return bool(
+            binder
+            and row["binder_hash"]
+            and constant_time_equals(token_hash(binder), str(row["binder_hash"]))
+        )
+
+    async def poll(
+        self, flow_id: str, user: users.User | None, binder: str
+    ) -> PollResult:
         row = self._get_flow(flow_id)
         if row is None:
+            raise NotFound("sign-in not found")
+        if row["auth_mode"] == "device" and not self._binder_ok(row, binder):
             raise NotFound("sign-in not found")
         if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
             raise NotFound("sign-in not found")
@@ -413,11 +430,15 @@ class AuthService:
             login_user_id=result.login_user_id,
         )
 
-    def cancel(self, flow_id: str, user: users.User | None) -> None:
+    def cancel(self, flow_id: str, user: users.User | None, binder: str) -> None:
         row = self._get_flow(flow_id)
-        if row is None:
+        if row is None or not self._binder_ok(row, binder):
             raise NotFound("sign-in not found")
         if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
             raise NotFound("sign-in not found")
         with self.db.connect() as connection:
-            connection.execute("DELETE FROM ms_flows WHERE flow_id = ?", (flow_id,))
+            # A flow that is already processing or finished is kept.
+            connection.execute(
+                "DELETE FROM ms_flows WHERE flow_id = ? AND status = 'pending'",
+                (flow_id,),
+            )

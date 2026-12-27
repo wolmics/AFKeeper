@@ -170,7 +170,9 @@ even when the button is hidden.
    `auth_mode:"pkce"` and `authorization_url`. The backend stores only the
    SHA-256 hash of the OAuth state and of the browser binder value; the PKCE
    verifier is encrypted (AES-256-GCM, bound to the flow id). It also sets an
-   HttpOnly `SameSite=Lax` `ms_oauth` cookie on `/api/auth/microsoft`.
+   HttpOnly `SameSite=Lax` `ms_oauth` binder cookie on
+   `/api/auth/microsoft`. This cookie ties the flow to the browser that started
+   it in both modes.
 2. The browser goes to Microsoft. Microsoft redirects to
    `GET /api/auth/microsoft/callback?code=...&state=...`. The callback checks
    the state hash and the binder cookie, consumes the flow atomically (one
@@ -203,7 +205,11 @@ needs no redirect URI but is not phishing-resistant.
    `https://www.microsoft.com/link` and enters the code.
 3. `GET /api/auth/microsoft/{flow_id}` polls Microsoft at most once per code
    interval, consumes the flow atomically, stores the account and (in `login`
-   mode) sets the session cookie in that poll response.
+   mode) sets the session cookie in that poll response. The poll and cancel
+   require the same `ms_oauth` binder cookie set at start, so another browser
+   cannot finish the login from the flow id alone. The exchange uses the
+   redirect URI stored on the flow. Pending flows can be cancelled; a flow
+   already processing or finished is kept.
 
 ### Accounts and tokens
 
@@ -299,9 +305,10 @@ curl -b cookies.txt -H "Content-Type: application/json" -H "Origin: http://127.0
   `wss://` with a verified certificate (optionally mutual TLS). The manager
   token travels in `X-Auth-Token`, not the URL.
 - **CSRF**: writes are checked against an Origin allowlist. Sign-in flows live
-  server-side and their ids are unguessable. The PKCE callback requires the
-  HttpOnly `SameSite=Lax` `ms_oauth` binder cookie set by the same browser that
-  started the flow, and OAuth state is matched by SHA-256 hash.
+  server-side and their ids are unguessable. Every flow is bound to the
+  starting browser with an HttpOnly `SameSite=Lax` `ms_oauth` binder cookie:
+  the PKCE callback, legacy device-code poll and cancel require it. OAuth
+  state is matched by SHA-256 hash.
 - **Tokens and sign-in secrets at rest**: AES-256-GCM with
   `TOKEN_ENCRYPTION_KEY`, bound to the account id for tokens and to the flow
   id for PKCE verifiers or legacy device codes. Passwords scrypt; session,

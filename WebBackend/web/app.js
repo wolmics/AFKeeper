@@ -727,9 +727,7 @@ async function sendCommand(event) {
 
 /* ---------- Microsoft sign-in flows (browser PKCE or legacy device code) ---------- */
 
-function flowBase(flow) {
-  return "/auth/microsoft/";
-}
+const FLOW_BASE = "/auth/microsoft/";
 
 async function startMicrosoftFlow(mode) {
   clearBanner();
@@ -772,8 +770,8 @@ function renderFlow(flow) {
   const status = flow.status;
   if (status === "complete" && flow.kind === "microsoft-login") {
     text("flow-status", "Signed in.");
-  } else if (status === "success" || status === "complete") {
-    text("flow-status", flow.account ? `Linked ${flow.account.mc_name}.` : "Account linked.");
+  } else if (status === "complete") {
+    text("flow-status", "Account linked.");
   } else if (status === "error") {
     text("flow-status", "Sign-in failed.");
   } else if (status === "expired") {
@@ -799,7 +797,7 @@ function renderFlow(flow) {
   const error = $("flow-error");
   error.classList.toggle("hidden", !flow.error);
   error.textContent = flow.error || "";
-  $("flow-cancel").textContent = ["success", "complete"].includes(status) ? "Close" : "Cancel";
+  $("flow-cancel").textContent = status === "complete" ? "Close" : "Cancel";
 }
 
 async function finishFlow(flow) {
@@ -817,19 +815,17 @@ async function pollFlow() {
   const current = state.flow;
   if (!current) return;
   try {
-    const result = await api(flowBase(current) + current.id);
+    const result = await api(FLOW_BASE + current.id);
     const merged = {
       ...current,
       mode: result.mode || current.mode,
       auth_mode: result.auth_mode || current.auth_mode,
       status: result.status,
       error: result.error,
-      account_id: result.account_id,
-      account: result.account || current.account,
     };
     state.flow = merged;
     renderFlow(merged);
-    if (result.status === "success" || result.status === "complete") {
+    if (result.status === "complete") {
       stopFlowTimer();
       await finishFlow(merged);
     } else if (["error", "expired", "cancelled"].includes(result.status)) {
@@ -850,7 +846,7 @@ async function closeFlow(cancel) {
   state.flow = null;
   hide("modal");
   if (cancel && flow && ["starting", "pending"].includes(flow.status)) {
-    try { await api(flowBase(flow) + flow.id, { method: "DELETE" }); } catch { /* ignore */ }
+    try { await api(FLOW_BASE + flow.id, { method: "DELETE" }); } catch { /* ignore */ }
   }
 }
 
@@ -1504,6 +1500,11 @@ async function boot() {
     if (event.target === $("modal")) closeFlow(true);
   });
 
+  setInterval(async () => {
+    if (document.hidden || !state.me) return;
+    await Promise.allSettled([loadBots(), loadHealth()]);
+  }, 4000);
+
   if (state.inviteToken) {
     showAuth();
     await loadTokenInfo();
@@ -1521,11 +1522,6 @@ async function boot() {
     if (error.status === 401) showAuth();
     else banner(error.message);
   }
-
-  setInterval(async () => {
-    if (document.hidden || !state.me) return;
-    await Promise.allSettled([loadBots(), loadHealth()]);
-  }, 4000);
 }
 
 async function handleMicrosoftReturn() {
@@ -1556,9 +1552,10 @@ async function handleMicrosoftReturn() {
         if (error.status === 401) {
           showAuth();
           banner("This sign-in link was already used or expired. Sign in again.");
-          return true;
+        } else {
+          banner(error.message);
         }
-        throw error;
+        return true;
       }
       banner("Signed in.", "ok", true);
       return true;

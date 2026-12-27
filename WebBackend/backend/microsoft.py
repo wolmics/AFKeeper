@@ -22,7 +22,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
@@ -120,12 +119,6 @@ class MicrosoftAuth:
         self._http = http or httpx.AsyncClient(timeout=30.0)
 
     @property
-    def mode(self) -> str:
-        if self.client_id and not self.legacy_device:
-            return "pkce"
-        return "device"
-
-    @property
     def authority(self) -> str:
         return f"{AUTHORITY_HOST}/{self.tenant}/oauth2/v2.0"
 
@@ -151,13 +144,15 @@ class MicrosoftAuth:
         }
         return self.authority + "/authorize?" + urlencode(params)
 
-    async def exchange_code(self, code: str, code_verifier: str) -> MsaToken:
+    async def exchange_code(
+        self, code: str, code_verifier: str, redirect_uri: str | None = None
+    ) -> MsaToken:
         """Exchange a one-time authorization code and PKCE verifier for tokens."""
         data = {
             "client_id": self.client_id,
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": self.redirect_uri,
+            "redirect_uri": redirect_uri or self.redirect_uri,
             "code_verifier": code_verifier,
             "scope": self.scope,
         }
@@ -376,9 +371,6 @@ class MicrosoftAuth:
         if not isinstance(body, dict):
             raise AuthError("unexpected non-object response from Microsoft")
         return body
-
-    def now(self) -> int:
-        return int(time.time())
 
     async def aclose(self) -> None:
         await self._http.aclose()

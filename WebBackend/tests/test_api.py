@@ -96,6 +96,8 @@ def test_pkce_flow_stays_pending_until_the_callback(client, fake_microsoft):
 
 def test_expired_flow_reports_an_error(client, app):
     flow = start_microsoft(client, "login", "code-alice")
+    binder = client.cookies.get("ms_oauth")
+    assert binder
     connection = sqlite3.connect(app.state.config.db_path)
     connection.execute("UPDATE ms_flows SET expires_at = 0 WHERE flow_id = ?", (flow["flow_id"],))
     connection.commit()
@@ -104,9 +106,11 @@ def test_expired_flow_reports_an_error(client, app):
     done = client.get(f"/api/auth/microsoft/{flow['flow_id']}")
     assert done.json()["status"] == "error"
     assert "expired" in done.json()["error"]
+    assert client.cookies.get("ms_oauth") is None
     assert client.get("/api/me").status_code == 401
 
     # A callback for an expired flow redirects to the flow but sets no session.
+    client.cookies.set("ms_oauth", binder, path="/api/auth/microsoft")
     late = callback(client, flow, "code-alice")
     assert late.status_code == 303
     assert f"ms_flow={flow['flow_id']}" in late.headers["location"]
