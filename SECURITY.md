@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-AFKeeper is pre-1.0 beta software. Security fixes go to the `main` branch only.
+AFKeeper is early alpha software. Security fixes go to the `main` branch only.
 There are no backports to older versions yet.
 
 ## Reporting a vulnerability

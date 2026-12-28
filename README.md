@@ -1,5 +1,11 @@
 # AFKeeper
 
+> [!WARNING]
+> **Early alpha.** AFKeeper is still being built. Expect bugs, missing features
+> and changes that break your setup. Do not put it on the public internet yet.
+> Docker, Linux and sign-in with a real Microsoft account are not fully tested.
+> See [`progress/README.md`](progress/README.md) for the plan and its progress.
+
 AFKeeper is a free, self-hosted website for running Minecraft: Java Edition
 bots with your own accounts. You link an account, pick a server and start a
 bot. The bot keeps the account online, shows you the chat and leaves the server
@@ -10,10 +16,6 @@ C++ Minecraft bot library by [adepierre](https://github.com/adepierre) and
 contributors. Licensed under the [GNU GPL v3](LICENSE).
 
 ![Panel of one Minecraft account with its health, chat, low-health limit and server](docs/images/account.png)
-
-> **Status: private beta.** Not ready for the public internet yet. Sign-in with
-> a real Microsoft account and the Docker setup still need a full test. The
-> plan and its progress are in [`progress/README.md`](progress/README.md).
 
 [What the bots do](#what-the-bots-do) ·
 [Sign-in and data](#sign-in-and-your-data) ·

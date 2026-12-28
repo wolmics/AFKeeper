@@ -8,7 +8,7 @@ starts, changes scope, or finishes.
 
 ## Current stage
 
-The project is a working private beta.
+The project is an early alpha.
 
 - **BotServer (C++)**: runs `CONNECTION` (light) and `SMART` (full) bots on
   Minecraft 26.2 by default. Eleven versions from 1.12.2 to 26.3 are built and
