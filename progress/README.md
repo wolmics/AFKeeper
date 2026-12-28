@@ -11,7 +11,8 @@ starts, changes scope, or finishes.
 The project is a working private beta.
 
 - **BotServer (C++)**: runs `CONNECTION` (light) and `SMART` (full) bots on
-  Minecraft 26.2. Smart commands are follow, unfollow, goto, say and cancel. It
+  Minecraft 26.2 by default. Eleven versions from 1.12.2 to 26.3 are built and
+  live-tested (see `WebBackend/backend/version_evidence.json`). Smart commands are follow, unfollow, goto, say and cancel. It
   has low-health disconnect, reconnect, TLS and optional mutual TLS. It accepts
   only `offline` or short-lived Minecraft `token` auth and keeps no Botcraft
   credential cache. Old `AFK`/`ACTIVE` names are accepted as aliases.
@@ -19,12 +20,37 @@ The project is a working private beta.
   (browser PKCE for an approved app; private legacy device-code fallback behind
   an explicit flag), website users, encrypted Minecraft account tokens, limits,
   admin tools, sessions and the bot API. It uses SQLite.
-- **Website**: static HTML/CSS/JS served by the backend. It has a landing page,
-  dashboard and admin panel.
+- **Website**: static HTML/CSS/JS served by the backend. It has a sign-in
+  page, one panel per Minecraft account, settings and an admin page.
+- **Version workers (optional)**: WebBackend can start one BotServer per
+  Minecraft version on demand, as local processes or containers. The default is
+  still one BotServer.
 - **Deployment**: Docker Compose for BotServer and WebBackend, generated private
   TLS certificates, volumes and self-hosting docs.
 - **Tests**: the backend test suite runs offline with a fake Microsoft client
   and a fake or simulated BotServer.
+
+Done in step 7 (version matrix):
+
+- Live-tested against vanilla servers on Windows: 1.12.2, 1.16.5, 1.18.2,
+  1.19.4, 1.20.1, 1.20.4, 1.21.1, 1.21.4, 1.21.8, 26.2 and 26.3.
+- `BotServer/tools/live_test.py` runs eleven checks per version and records the
+  evidence. The website has a version picker and labels every version Tested,
+  Built but untested, or Not supported from that evidence.
+- `scripts/build-worker.sh` builds local workers without Docker.
+- CI builds one worker image per version and live-tests it when the repository
+  variable `ACCEPT_MINECRAFT_EULA` is `true`. It has not run on GitHub yet.
+
+Done in step 6 (version workers):
+
+- `backend/workers.py` routes each bot to a worker for its exact version, starts
+  workers on demand, stops idle ones and restarts crashed ones without touching
+  other versions. A worker that keeps crashing is given up.
+- Launchers: local processes, or containers through `backend/worker_agent.py`,
+  the only part with access to Docker.
+- `BotServer/src/VersionAdapter.hpp` handles chat, position and disconnect
+  packets of all versions.
+- Not run yet: the Docker setup.
 
 Done in step 5 (safe Minecraft sign-in):
 
@@ -170,8 +196,8 @@ Accepted design:
 | 3 | Admin-managed quotas: presets and per-user limits, enforced on link, start, command and restore | Done |
 | 4 | Real bot kinds: light connection-only bot and full Smart bot, capability reporting, cancellable commands | Done |
 | 5 | Safe Minecraft sign-in: one auth service, approved app ID, browser PKCE, encrypted tokens and atomic cache | Done |
-| 6 | Version workers: scheduler, on-demand worker images, version adapters, isolated processes, central token handoff | Not started |
-| 7 | Version matrix: CI images and live vanilla tests, version picker and honest support labels | Not started |
+| 6 | Version workers: scheduler, on-demand worker images, version adapters, isolated processes, central token handoff | Done in code; Docker setup not run yet |
+| 7 | Version matrix: CI images and live vanilla tests, version picker and honest support labels | Done in code; CI and images not run yet |
 | 8 | Isolation and abuse hardening: block internal targets, mTLS by default, strict CSP, non-root containers, persistent rate limits | Not started |
 | 9 | One-command self-hosting: Compose with Caddy, setup wizard, health checks, backup/restore, LAN mode | Not started |
 | 10 | Open-source UX and v0.1 release: onboarding, docs, screenshots, changelog, install testing | Not started |
@@ -194,6 +220,16 @@ internet exposure.
 - Step 6 workers must not share Botcraft's cache. BotServer no longer reads or
   writes `botcraft_cached_credentials.json`; WebBackend is the only token
   store and sends short-lived Minecraft tokens per bot start/restart.
+- To add a version: build it, run `live_test.py <version> --accept-eula
+  --record`, and add it to the CI matrix. 41 of Botcraft's 52 versions are not
+  built or tested yet.
+- The live tests ran on Windows with offline-mode servers. Linux images,
+  online-mode servers with a real account, and modded servers are untested.
+- Step 8: containers still run as root (without capabilities), workers can reach
+  internal addresses, and `WORKER_ISOLATE_SMART` is off by default.
+- Open decision: with `MICROSOFT_SIGNIN=true`, any Microsoft login creates a
+  website user even when registration is closed. Decide whether it should only
+  let existing users in.
 - Keep the single-backend-process rule until rate limits, locks and flows move
   to a shared store.
 
@@ -332,3 +368,58 @@ internet exposure.
     per-flow PKCE verifier binding, pending-only cancel and legacy production
     HTTPS: 103 backend tests pass.
   - Not done yet: steps 6-10.
+- **2026-12-27**: Reviewed step 5 and finished step 6 in code (version workers).
+  - Step 5 review fixes: `MICROSOFT_SIGNIN=false` only hid the button, and
+    `POST /api/auth/microsoft/start` still let anyone with a Microsoft account
+    create a website user; the server now refuses. The binder cookie of the
+    legacy device flow expired after 10 minutes although the code is valid for
+    15; it now lasts as long as the code. Both have regression tests.
+  - Step 6: `WorkerPool`, process and agent launchers, worker agent, version
+    adapters, `mc_version` on bot start, worker list in the admin overview,
+    `--exit-with-stdin` and `BOTSERVER_TOKEN` in BotServer,
+    `deploy/docker-compose.workers.yml` and `deploy/build-workers.sh`.
+  - A bot whose worker crashes within its first 30 seconds is no longer left
+    looking active, and a failed automatic restart marks the bot stopped.
+  - Checked locally: 131 backend tests pass. BotServer 26.2 was built with
+    Visual Studio 2022 against the prebuilt Botcraft libraries, and the pool
+    ran it as a real worker: start, both bot kinds, crash and restore, stop.
+    `BotInstance.cpp` passes a compiler syntax check for 24 versions from 1.12.2
+    to 26.3.
+  - Not run: Docker (images, agent, Compose file), GitHub CI, linking any other
+    version, and a connection to a real Minecraft server or Microsoft.
+  - Not done yet: steps 7-10.
+- **2026-12-27**: Finished step 7 in code (version matrix).
+  - Built workers for 11 versions with CMake and Visual Studio 2022 and
+    live-tested each against Mojang's vanilla server: join (both kinds), server
+    and player chat, goto, follow and cancel, respawn, kick and reconnect, stop
+    and low-health stop. All 11 passed all ten checks.
+  - The live tests found bugs in every version, including 26.2, now fixed:
+    `follow` never found its target, because Botcraft names every player entity
+    "player"; it now uses the tab list. `/say`, join, leave and death messages
+    were dropped and kick reasons could be raw JSON, because Botcraft only reads
+    literal text; `BotServer/src/ChatText.hpp` handles translated text.
+  - The Docker build could not work: `.dockerignore` left out Botcraft's own
+    asset files, which its CMake needs. They are included now.
+  - Website version picker with support labels, checked in a browser with real
+    workers. 136 backend tests pass.
+  - Not run: Docker, GitHub CI, a real Microsoft account or online-mode server.
+  - Not done yet: steps 8-10.
+- **2026-12-28**: Prepared the repository page for GitHub and the Minecraft app
+  review.
+  - New `README.md` with screenshots from demo mode (`docs/images/`), sign-in
+    and data explanation, rules for use, contact and Botcraft credits.
+  - Small fixes found on the way: the website logo no longer has a gap, the
+    chat form shows only the fields of the chosen command, and demo chat shows
+    the bot's name.
+  - 136 backend tests pass. The repository is not on GitHub yet.
+- **2026-12-28**: Redesigned the website as a plain self-hosted panel.
+  - Removed the landing page, plan cards and web fonts. Signed out, the page
+    shows only the form that is needed.
+  - Each Minecraft account has its own panel and link: status, chat, input for
+    messages and commands, movement, low-health limit and server settings.
+  - New: `GET /api/accounts/{id}/chat` (last 300 lines, memory only) and
+    `last_run` in `/api/me`, which fills the panel with the last settings.
+  - `say` with a leading `/` now runs a server command on 1.19 and newer too.
+    The live test checks it (`server-command`).
+  - Changing settings of a running bot restarts it, because BotServer cannot
+    change them while the bot runs.

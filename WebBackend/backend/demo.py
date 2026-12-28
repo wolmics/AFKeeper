@@ -138,7 +138,7 @@ class DemoBotServer:
             elif action == "say":
                 await self._emit(
                     bot_id,
-                    {"name": entry["name"], "message": str(data.get("message", ""))},
+                    {"sender": entry["name"], "message": str(data.get("message", ""))},
                     message_type="event.chat",
                 )
             else:

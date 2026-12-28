@@ -1,0 +1,75 @@
+# AFKeeper with version workers: one container per Minecraft version, started
+# when a bot needs it and stopped when idle. Use this file instead of
+# docker-compose.yml, not together with it.
+#
+#   cd deploy
+#   cp .env.example .env                    # also set WORKER_VERSIONS
+#   sh build-workers.sh                     # one image per version
+#   docker compose -f docker-compose.workers.yml up -d --build
+#
+# Only worker-agent can reach Docker. It has no network, and the website can
+# ask it for one thing: a worker for an allowed version.
+
+services:
+  # Creates the private CA and the certificate all workers share, once.
+  worker-certs:
+    image: afkeeper-worker:${DEFAULT_MC_VERSION:?set DEFAULT_MC_VERSION in deploy/.env}
+    entrypoint: ["/usr/local/bin/gen-botserver-certs.sh", "/certs"]
+    network_mode: none
+    volumes:
+      - worker-certs:/certs
+
+  worker-agent:
+    build:
+      context: ../WebBackend
+    command: ["python", "-m", "backend.worker_agent"]
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      WORKER_VERSIONS: ${WORKER_VERSIONS:?set WORKER_VERSIONS in deploy/.env}
+      WORKER_MAX: ${WORKER_MAX:-8}
+      WORKER_MEMORY_MB: ${WORKER_MEMORY_MB:-2048}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - worker-agent:/run/afkeeper
+
+  backend:
+    build:
+      context: ../WebBackend
+    restart: unless-stopped
+    depends_on:
+      worker-certs:
+        condition: service_completed_successfully
+      worker-agent:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      DB_PATH: /data/backend.db
+      WORKER_MODE: agent
+      BOTSERVER_CA_FILE: /certs/ca.crt
+      BOTSERVER_TOKEN: ${BOTSERVER_TOKEN:?set BOTSERVER_TOKEN in deploy/.env}
+      FORWARDED_ALLOW_IPS: "*"
+      AUTO_RESTORE_BOTS: "true"
+    networks: [default, workers]
+    volumes:
+      - backend-data:/data
+      - worker-certs:/certs:ro
+      - worker-agent:/run/afkeeper
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:8000:8000"
+
+networks:
+  workers:
+    name: afkeeper-workers
+
+volumes:
+  worker-certs:
+    name: afkeeper-worker-certs
+  worker-agent:
+  backend-data:

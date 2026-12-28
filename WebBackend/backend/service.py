@@ -11,7 +11,8 @@ import math
 import secrets
 import sqlite3
 import time
-from typing import Any
+from collections import deque
+from typing import Any, Callable
 
 from . import accounts, audit, plans, users
 from .botserver import BotServerClient, BotServerError
@@ -43,6 +44,9 @@ AUTH_ERROR_HINTS = (
 )
 
 SUPPORTED_COMMANDS = set(plans.COMMANDS)
+
+# Recent chat lines kept in memory per Minecraft account.
+CHAT_HISTORY = 300
 
 
 def _as_bot(row: sqlite3.Row, live: dict[str, dict]) -> dict[str, Any]:
@@ -121,6 +125,8 @@ class BotService:
 
         self._subscribers: set[asyncio.Queue[dict]] = set()
         self._owners: dict[str, str] = {}
+        self._chat: dict[str, deque[dict]] = {}
+        self._last_chat_id = 0
         self._state_since: dict[str, float] = {}
         self._last_state: dict[str, str] = {}
         self._last_recovery: dict[str, float] = {}
@@ -128,15 +134,21 @@ class BotService:
         self._started_at = time.time()
         self._start_lock = asyncio.Lock()
         self._restore_lock = asyncio.Lock()
+        # Bots with a start request in flight; a sync may not list them yet.
+        self._starting: set[str] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
     async def start(self) -> None:
         with self.db.connect() as connection:
             rows = connection.execute(
-                "SELECT bot_id, user_id FROM bots WHERE stopped_at IS NULL"
+                "SELECT bot_id, user_id, kind, mc_version FROM bots WHERE stopped_at IS NULL"
             ).fetchall()
         self._owners = {row["bot_id"]: row["user_id"] for row in rows}
+        adopt = getattr(self.bots, "adopt", None)
+        if adopt is not None:
+            for row in rows:
+                adopt(row["bot_id"], row["mc_version"], row["kind"])
         self._supervisor = asyncio.create_task(self._supervise(), name="token-supervisor")
 
     async def close(self) -> None:
@@ -205,19 +217,76 @@ class BotService:
                     "UPDATE bots SET last_error = ? WHERE bot_id = ? AND stopped_at IS NULL",
                     (data.get("reason") or "kicked", bot_id),
                 )
+        elif message_type == "event.chat":
+            data = self._remember_chat(bot_id, data)
 
         self._publish(
             {"type": message_type, "bot_id": bot_id, "data": data, "user_id": owner}
         )
 
-    async def on_sync(self, snapshot: dict[str, dict]) -> None:
-        """Reconcile the database after a (re)connect to BotServer."""
+    def _remember_chat(self, bot_id: str, data: dict) -> dict:
+        """Keep a chat line for the account's panel and return it with an id."""
+        with self.db.connect() as connection:
+            row = connection.execute(
+                "SELECT account_id FROM bots WHERE bot_id = ?", (bot_id,)
+            ).fetchone()
+        if row is None:
+            return data
+        # Time-based, so ids keep growing across restarts of this process.
+        self._last_chat_id = max(self._last_chat_id + 1, time.time_ns() // 1000)
+        line = {
+            "id": self._last_chat_id,
+            "at": now(),
+            "account_id": row["account_id"],
+            "sender": str(data.get("sender") or ""),
+            "message": str(data.get("message") or ""),
+            "system": bool(data.get("system")),
+        }
+        self._chat.setdefault(row["account_id"], deque(maxlen=CHAT_HISTORY)).append(line)
+        return line
+
+    def chat_history(self, account_id: str) -> list[dict]:
+        return list(self._chat.get(account_id, ()))
+
+    def forget_chat(self, account_id: str) -> None:
+        self._chat.pop(account_id, None)
+
+    def last_runs(self, user_id: str) -> dict[str, dict[str, Any]]:
+        """The newest bot of each account: its settings and how it ended."""
+        with self.db.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM bots WHERE user_id = ? ORDER BY created_at, rowid",
+                (user_id,),
+            ).fetchall()
+        return {
+            row["account_id"]: {
+                "kind": plans.normalize_kind(str(row["kind"])) or str(row["kind"]),
+                "host": row["host"],
+                "port": int(row["port"]),
+                "mc_version": row["mc_version"] or None,
+                "low_health_disconnect": float(row["low_health_disconnect"] or 0),
+                "stopped_at": row["stopped_at"],
+                "error": row["last_error"] or None,
+            }
+            for row in rows
+        }
+
+    def _active_rows(self, belongs: Callable[[Any], bool] | None) -> list[sqlite3.Row]:
         with self.db.connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM bots WHERE stopped_at IS NULL"
             ).fetchall()
+        return [row for row in rows if belongs is None or belongs(row)]
 
-        for row in rows:
+    async def on_sync(
+        self, snapshot: dict[str, dict], belongs: Callable[[Any], bool] | None = None
+    ) -> None:
+        """Reconcile the database after a (re)connect to BotServer.
+
+        `belongs` limits this to the bots of one version worker, so the restart
+        of one worker says nothing about bots on the others.
+        """
+        for row in self._active_rows(belongs):
             live = snapshot.get(row["bot_id"])
             if live is not None:
                 live_version = str(live.get("mc_version") or "")
@@ -228,27 +297,30 @@ class BotService:
                             (live_version, row["bot_id"]),
                         )
                 continue
-            if now() - int(row["created_at"]) < 30:
-                continue  # still starting, the next sync will tell
+            if row["bot_id"] in self._starting:
+                continue  # its start request reports the outcome
 
             log.warning("bot %s is gone from the bot server", row["bot_id"])
-            with self.db.connect() as connection:
-                connection.execute(
-                    "UPDATE bots SET stopped_at = ?, last_state = 'stopped', "
-                    "last_error = ? WHERE bot_id = ?",
-                    (now(), "bot server no longer has this bot", row["bot_id"]),
-                )
-            self._state_since.pop(row["bot_id"], None)
-            self._publish(
-                {
-                    "type": "event.status",
-                    "bot_id": row["bot_id"],
-                    "data": {"state": "stopped", "error": "bot server no longer has this bot"},
-                    "user_id": row["user_id"],
-                }
-            )
+            self._lose(row, "bot server no longer has this bot")
             if self.config.auto_restore_bots:
                 asyncio.create_task(self._restore(dict(row)))
+
+    def on_lost(self, belongs: Callable[[Any], bool], reason: str) -> None:
+        """A worker is gone for good: stop its bots without restoring them."""
+        for row in self._active_rows(belongs):
+            if row["bot_id"] not in self._starting:
+                self._lose(row, reason)
+
+    def _lose(self, row: Any, reason: str) -> None:
+        self._mark_stopped(row["bot_id"], reason)
+        self._publish(
+            {
+                "type": "event.status",
+                "bot_id": row["bot_id"],
+                "data": {"state": "stopped", "error": reason},
+                "user_id": row["user_id"],
+            }
+        )
 
     # -- read --------------------------------------------------------------
 
@@ -257,6 +329,54 @@ class BotService:
             return None
         version = str(getattr(self.bots, "mc_version", "") or "")
         return version or None
+
+    def server_mc_versions(self) -> list[str]:
+        versions = getattr(self.bots, "versions", None)
+        if versions is not None:
+            return list(versions)
+        version = self.server_mc_version()
+        return [version] if version else []
+
+    def _pick_version(self, requested: str | None) -> str | None:
+        """Resolve the version for a new bot, or explain why it cannot run."""
+        requested = (requested or "").strip()
+        if not requested:
+            return self.server_mc_version()
+        available = self.server_mc_versions()
+        if requested not in available:
+            raise ServiceError(
+                f"Minecraft {requested} is not available on this server"
+                + (f" (available: {', '.join(available)})" if available else "")
+            )
+        return requested
+
+    async def _request_start(
+        self,
+        bot_id: str,
+        *,
+        kind: str,
+        host: str,
+        port: int,
+        low_health_disconnect: float,
+        auth: dict[str, str],
+        mc_version: str | None,
+    ) -> dict:
+        assert self.bots is not None
+        data: dict[str, Any] = {
+            "kind": kind,
+            "host": host,
+            "port": port,
+            "auth": auth,
+            "low_health_disconnect": low_health_disconnect,
+        }
+        if mc_version and hasattr(self.bots, "prepare"):
+            # Picks the worker; never sent to a BotServer.
+            data["mc_version"] = mc_version
+        self._starting.add(bot_id)
+        try:
+            return await self.bots.request("bot.start", bot_id, data)
+        finally:
+            self._starting.discard(bot_id)
 
     def user_bots(self, user_id: str) -> list[dict]:
         with self.db.connect() as connection:
@@ -310,7 +430,7 @@ class BotService:
             ).fetchone()
             if int(active["count"]) >= plan.max_bots:
                 raise Conflict(
-                    f"your plan allows at most {plan.max_bots} bots at the same time"
+                    f"you can run at most {plan.max_bots} bots at the same time"
                 )
             if kind == plans.KIND_SMART:
                 smart = connection.execute(
@@ -320,7 +440,7 @@ class BotService:
                 ).fetchone()
                 if int(smart["count"]) >= plan.max_smart_bots:
                     raise Conflict(
-                        f"your plan allows at most {plan.max_smart_bots} Smart bots at the same time"
+                        f"you can run at most {plan.max_smart_bots} Smart bots at the same time"
                     )
             busy = connection.execute(
                 "SELECT bot_id FROM bots WHERE account_id = ? AND stopped_at IS NULL",
@@ -337,6 +457,7 @@ class BotService:
         port: int,
         kind: str,
         low_health_disconnect: float = 0.0,
+        mc_version: str | None = None,
     ) -> dict:
         if self.bots is None or not self.bots.connected:
             raise UpstreamError("the bot server is not connected")
@@ -350,10 +471,12 @@ class BotService:
         kind = normalized
         if kind not in plan.allowed_kinds:
             raise Forbidden(
-                "your plan does not include Smart bots; ask an admin to raise your Smart bot limit"
+                "your user has no Smart bots; ask an admin to raise your Smart bot limit"
             )
         if low_health_disconnect < 0 or low_health_disconnect > 20:
             raise ServiceError("low_health_disconnect must be between 0 (off) and 20")
+
+        version = self._pick_version(mc_version)
 
         account = accounts.get_account(self.db, account_id, user.id)
         if account.reauth_required:
@@ -364,17 +487,29 @@ class BotService:
         # not leave a half-created bot behind.
         auth = await self._auth_payload(account)
 
+        bot_id = "bot_" + secrets.token_hex(8)
+        if hasattr(self.bots, "prepare"):
+            # Starting a worker can take a while; do it before taking the lock
+            # so it does not hold up starts on other versions.
+            try:
+                await self.bots.prepare(bot_id, version or "", kind)
+            except BotServerError as error:
+                raise UpstreamError(str(error)) from error
+
         async with self._start_lock:
             # Re-check under the lock so two simultaneous starts cannot pass
             # the total or Smart limit together.
-            self._check_start_quota(user, plan, kind, account_id)
-            bot_id = "bot_" + secrets.token_hex(8)
+            try:
+                self._check_start_quota(user, plan, kind, account_id)
+            except ServiceError:
+                self._forget(bot_id)
+                raise
             with self.db.connect() as connection:
                 connection.execute(
                     "INSERT INTO bots(bot_id, user_id, account_id, kind, mc_version, host, port, "
                     "low_health_disconnect, created_at, last_state) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
-                        bot_id, user.id, account_id, kind, self.server_mc_version(), host, port,
+                        bot_id, user.id, account_id, kind, version, host, port,
                         low_health_disconnect, now(), "starting",
                     ),
                 )
@@ -382,16 +517,14 @@ class BotService:
             self._state_since[bot_id] = time.monotonic()
 
             try:
-                reply = await self.bots.request(
-                    "bot.start",
+                reply = await self._request_start(
                     bot_id,
-                    {
-                        "kind": kind,
-                        "host": host,
-                        "port": port,
-                        "auth": auth,
-                        "low_health_disconnect": low_health_disconnect,
-                    },
+                    kind=kind,
+                    host=host,
+                    port=port,
+                    low_health_disconnect=low_health_disconnect,
+                    auth=auth,
+                    mc_version=version,
                 )
             except BotServerError as error:
                 self._mark_stopped(bot_id, f"bot server did not accept the bot: {error}")
@@ -438,7 +571,7 @@ class BotService:
         plan = plans.plan_for(user)
         if user.status != "active" or not plan.can_send_commands:
             raise Forbidden(
-                "your plan does not include Smart commands; ask an admin to raise your Smart bot limit"
+                "your user cannot send Smart commands; ask an admin to raise your Smart bot limit"
             )
 
         row = self._bot_row(user.id, bot_id)
@@ -464,10 +597,16 @@ class BotService:
                 "WHERE bot_id = ? AND stopped_at IS NULL",
                 (now(), error, bot_id),
             )
-        if self.bots is not None:
-            self.bots.snapshot.pop(bot_id, None)
+        self._forget(bot_id)
         self._owners.pop(bot_id, None)
         self._state_since.pop(bot_id, None)
+
+    def _forget(self, bot_id: str) -> None:
+        forget = getattr(self.bots, "forget", None)
+        if forget is not None:
+            forget(bot_id)
+        elif self.bots is not None:
+            self.bots.snapshot.pop(bot_id, None)
 
     async def stop_user_bots(
         self, user_id: str, *, reason: str = "account disabled"
@@ -649,6 +788,8 @@ class BotService:
                 "connected": bool(self.bots and self.bots.connected),
                 "bots": len(live),
                 "mc_version": self.server_mc_version(),
+                "mc_versions": self.server_mc_versions(),
+                "workers": self.bots.describe() if hasattr(self.bots, "describe") else [],
                 "features": sorted(getattr(self.bots, "features", set())) if self.bots else [],
                 "capabilities": {
                     str(kind): [str(item) for item in caps]
@@ -721,6 +862,7 @@ class BotService:
 
     async def _restart(self, row: dict) -> None:
         bot_id = row["bot_id"]
+        stopped = False
         try:
             user = users.get_user(self.db, row["user_id"])
             if user.status != "active":
@@ -730,26 +872,29 @@ class BotService:
             if self.bots is None or not self.bots.connected:
                 return
             try:
-                await self.bots.request("bot.stop", bot_id, timeout=60)
+                reply = await self.bots.request("bot.stop", bot_id, timeout=60)
+                stopped = bool(reply.get("ok")) or "unknown bot_id" in str(reply.get("error"))
             except BotServerError:
                 pass
             kind = plans.normalize_kind(str(row["kind"])) or str(row["kind"])
-            reply = await self.bots.request(
-                "bot.start",
+            reply = await self._request_start(
                 bot_id,
-                {
-                    "kind": kind,
-                    "host": row["host"],
-                    "port": row["port"],
-                    "low_health_disconnect": float(row["low_health_disconnect"] or 0),
-                    "auth": auth,
-                },
+                kind=kind,
+                host=row["host"],
+                port=row["port"],
+                low_health_disconnect=float(row["low_health_disconnect"] or 0),
+                auth=auth,
+                mc_version=row["mc_version"],
             )
             if not reply.get("ok"):
                 raise ServiceError(str(reply.get("error") or "restart rejected"))
             log.info("bot %s restarted with fresh credentials", bot_id)
         except (ServiceError, ReauthRequired, BotServerError) as error:
             log.warning("restart of bot %s failed: %s", bot_id, error)
+            if stopped:
+                # Nothing runs any more; do not leave the bot looking active.
+                self._lose(row, f"automatic restart failed: {error}")
+                return
             with self.db.connect() as connection:
                 connection.execute(
                     "UPDATE bots SET last_error = ? WHERE bot_id = ?",
@@ -787,16 +932,14 @@ class BotService:
                 auth = await self._auth_payload(account)
                 if self.bots is None or not self.bots.connected:
                     return
-                reply = await self.bots.request(
-                    "bot.start",
+                reply = await self._request_start(
                     row["bot_id"],
-                    {
-                        "kind": kind,
-                        "host": row["host"],
-                        "port": row["port"],
-                        "low_health_disconnect": float(row["low_health_disconnect"] or 0),
-                        "auth": auth,
-                    },
+                    kind=kind,
+                    host=row["host"],
+                    port=row["port"],
+                    low_health_disconnect=float(row["low_health_disconnect"] or 0),
+                    auth=auth,
+                    mc_version=row["mc_version"],
                 )
                 if not reply.get("ok"):
                     raise ServiceError(str(reply.get("error") or "restore rejected"))
@@ -804,7 +947,12 @@ class BotService:
                     connection.execute(
                         "UPDATE bots SET stopped_at = NULL, last_state = 'starting', "
                         "last_error = NULL, mc_version = COALESCE(?, mc_version) WHERE bot_id = ?",
-                        (self.server_mc_version(), row["bot_id"]),
+                        (
+                            # Workers restore the exact version; a single
+                            # BotServer only has the one it was built for.
+                            None if hasattr(self.bots, "prepare") else self.server_mc_version(),
+                            row["bot_id"],
+                        ),
                     )
                 self._owners[row["bot_id"]] = row["user_id"]
                 self._state_since[row["bot_id"]] = time.monotonic()

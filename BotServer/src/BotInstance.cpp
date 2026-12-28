@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "BotInstance.hpp"
+#include "VersionAdapter.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -17,16 +18,10 @@
 #include <botcraft/Network/NetworkManager.hpp>
 #include <botcraft/Utilities/Logger.hpp>
 
-#include <protocolCraft/Packets/Configuration/Clientbound/ClientboundDisconnectPacket.hpp>
-#include <protocolCraft/Packets/Game/Clientbound/ClientboundDisconnectPacket.hpp>
-#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerChatPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoRemovePacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerInfoUpdatePacket.hpp>
-#include <protocolCraft/Packets/Game/Clientbound/ClientboundPlayerPositionPacket.hpp>
 #include <protocolCraft/Packets/Game/Clientbound/ClientboundSetHealthPacket.hpp>
-#include <protocolCraft/Packets/Game/Clientbound/ClientboundSystemChatPacket.hpp>
-#include <protocolCraft/Packets/Login/Clientbound/ClientboundLoginDisconnectPacket.hpp>
 #include <protocolCraft/Packets/Game/Serverbound/ServerboundAcceptTeleportationPacket.hpp>
 
 #include <algorithm>
@@ -51,12 +46,6 @@ namespace botserver
             lower(left);
             lower(right);
             return left == right;
-        }
-
-        std::string ChatText(const ProtocolCraft::Chat& chat)
-        {
-            const std::string text = chat.GetText();
-            return text.empty() ? chat.Serialize().Dump() : text;
         }
 
         /// Packet hooks shared by the light connection client and the full
@@ -146,6 +135,15 @@ namespace botserver
 
             void SendChatMessage(const std::string& message) override
             {
+#if PROTOCOL_VERSION > 758 /* > 1.18.2 */
+                // Commands have their own packet since 1.19; a chat message
+                // starting with '/' would be shown as plain text.
+                if (message.size() > 1 && message[0] == '/')
+                {
+                    TClient::SendChatCommand(message.substr(1));
+                    return;
+                }
+#endif
                 TClient::SendChatMessage(message);
             }
 
@@ -162,34 +160,29 @@ namespace botserver
                 return it == player_names_.end() ? std::string() : it->second;
             }
 
+#if PROTOCOL_VERSION < 759 /* < 1.19 */
+            void Handle(ProtocolCraft::ClientboundChatPacket& packet) override
+            {
+                EmitChat(adapter::ReadChat(packet));
+            }
+#else
             void Handle(ProtocolCraft::ClientboundPlayerChatPacket& packet) override
             {
-                std::string sender = ResolvePlayerName(packet.GetSender());
-                if (sender.empty())
-                {
-                    sender = "?";
-                }
-
-                Emit("event.chat", {
-                    { "sender", sender },
-                    { "message", packet.GetBody().GetContent() }
-                });
+                EmitChat(adapter::ReadChat(packet));
             }
 
             void Handle(ProtocolCraft::ClientboundSystemChatPacket& packet) override
             {
-                const std::string message = packet.GetContent().GetText();
-                if (message.empty())
-                {
-                    return;
-                }
-
-                Emit("event.chat", {
-                    { "sender", "" },
-                    { "message", message },
-                    { "system", true }
-                });
+                EmitChat(adapter::ReadChat(packet));
             }
+
+#if PROTOCOL_VERSION > 760 /* > 1.19.2 */
+            void Handle(ProtocolCraft::ClientboundDisguisedChatPacket& packet) override
+            {
+                EmitChat(adapter::ReadChat(packet));
+            }
+#endif
+#endif
 
 #if PROTOCOL_VERSION < 761 /* < 1.19.3 */
             void Handle(ProtocolCraft::ClientboundPlayerInfoPacket& packet) override
@@ -206,13 +199,10 @@ namespace botserver
                 {
                     for (const auto& [uuid, info] : packet.GetEntries())
                     {
+                        player_names_[uuid] = info.GetName();
                         if (info.GetDisplayName().has_value())
                         {
-                            player_names_[uuid] = info.GetDisplayName().value().GetText();
-                        }
-                        else
-                        {
-                            player_names_[uuid] = info.GetName();
+                            SetDisplayName(uuid, info.GetDisplayName().value());
                         }
                     }
                 }
@@ -222,7 +212,7 @@ namespace botserver
                     {
                         if (info.GetDisplayName().has_value())
                         {
-                            player_names_[uuid] = info.GetDisplayName().value().GetText();
+                            SetDisplayName(uuid, info.GetDisplayName().value());
                         }
                     }
                 }
@@ -255,7 +245,7 @@ namespace botserver
                         {
                             if (info.display_name.has_value())
                             {
-                                player_names_[uuid] = info.display_name.value().GetText();
+                                SetDisplayName(uuid, info.display_name.value());
                             }
                         }
                     }
@@ -298,19 +288,11 @@ namespace botserver
             {
                 ConfirmTeleport(packet);
 
+                const adapter::PositionUpdate update = adapter::ReadPosition(packet);
                 std::lock_guard<std::mutex> lock(position_mutex_);
-#if PROTOCOL_VERSION > 767 /* > 1.21.1 */
-                const auto& change = packet.GetChange();
-                const auto& position = change.GetPosition();
-                const int relatives = packet.GetRelatives();
-                x_ = ((relatives & 1) && has_position_) ? x_ + position[0] : position[0];
-                y_ = ((relatives & 2) && has_position_) ? y_ + position[1] : position[1];
-                z_ = ((relatives & 4) && has_position_) ? z_ + position[2] : position[2];
-#else
-                x_ = packet.GetX();
-                y_ = packet.GetY();
-                z_ = packet.GetZ();
-#endif
+                x_ = (update.relative_x && has_position_) ? x_ + update.x : update.x;
+                y_ = (update.relative_y && has_position_) ? y_ + update.y : update.y;
+                z_ = (update.relative_z && has_position_) ? z_ + update.z : update.z;
                 has_position_ = true;
             }
 
@@ -322,7 +304,7 @@ namespace botserver
 
             void Handle(ProtocolCraft::ClientboundDisconnectPacket& packet) override
             {
-                SetKickReason(ChatText(packet.GetReason()));
+                SetKickReason(adapter::DisconnectReason(packet));
                 // Same effect as ConnectionClient's handler; calling it through
                 // the template base hits an MSVC lookup bug in GenericHandler.
                 this->SetShouldBeClosed(true);
@@ -330,23 +312,56 @@ namespace botserver
 
             void Handle(ProtocolCraft::ClientboundLoginDisconnectPacket& packet) override
             {
-#if PROTOCOL_VERSION < 765 /* < 1.20.3 */
-                SetKickReason(ChatText(packet.GetReason()));
-#else
-                SetKickReason(packet.GetReason());
-#endif
+                SetKickReason(adapter::DisconnectReason(packet));
                 this->SetShouldBeClosed(true);
             }
 
 #if PROTOCOL_VERSION > 763 /* > 1.20.1 */
             void Handle(ProtocolCraft::ClientboundDisconnectConfigurationPacket& packet) override
             {
-                SetKickReason(ChatText(packet.GetReason()));
+                SetKickReason(adapter::DisconnectReason(packet));
                 this->SetShouldBeClosed(true);
             }
 #endif
 
         private:
+            void EmitChat(const adapter::ChatLine& line)
+            {
+                if (line.system)
+                {
+                    if (!line.message.empty())
+                    {
+                        Emit("event.chat", {
+                            { "sender", "" },
+                            { "message", line.message },
+                            { "system", true }
+                        });
+                    }
+                    return;
+                }
+
+                std::string sender = line.sender_uuid ? ResolvePlayerName(*line.sender_uuid) : std::string();
+                if (sender.empty())
+                {
+                    sender = line.sender_name.empty() ? "?" : line.sender_name;
+                }
+                Emit("event.chat", {
+                    { "sender", sender },
+                    { "message", line.message }
+                });
+            }
+
+            /// Call with names_mutex_ held. Keeps the profile name when the
+            /// display name has no text.
+            void SetDisplayName(const ProtocolCraft::UUID& uuid, const ProtocolCraft::Chat& name)
+            {
+                const std::string text = adapter::ChatText(name);
+                if (!text.empty())
+                {
+                    player_names_[uuid] = text;
+                }
+            }
+
             void SetKickReason(const std::string& reason)
             {
                 {
@@ -821,10 +836,11 @@ namespace botserver
                     continue;
                 }
 
-                const auto player = std::static_pointer_cast<Botcraft::PlayerEntity>(entity);
-                if (IEquals(player->GetName(), follow_target_))
+                // PlayerEntity::GetName() is the entity type name; the tab
+                // list knows who it is.
+                if (IEquals(client.GetPlayerName(entity->GetUUID()), follow_target_))
                 {
-                    target_position = player->GetPosition();
+                    target_position = entity->GetPosition();
                     break;
                 }
             }

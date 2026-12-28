@@ -25,7 +25,10 @@ FollowBot
 # Botcraft: keep only sources, cmake and 3rdparty/asio. The system OpenSSL and
 # zlib are used (installed in BotServer/Dockerfile), GUI and tests are off.
 Botcraft/bin
-Botcraft/Assets
+# Botcraft/Assets/<version>/custom is part of its sources and needed; the
+# Minecraft files next to it are downloaded during the build.
+Botcraft/Assets/*/client.jar
+Botcraft/Assets/*/minecraft
 Botcraft/Examples
 Botcraft/Visuals
 Botcraft/doc
@@ -48,5 +51,6 @@ Botcraft/3rdparty/stb_image
 Botcraft/3rdparty/subprocess
 Botcraft/3rdparty/asio/asio/src
 
+workers
 BotServer/build
 BotServer/tools/msa_account.json

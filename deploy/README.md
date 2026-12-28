@@ -25,8 +25,9 @@ Microsoft sign-in and Minecraft account linking run in WebBackend through one
 auth service. For an approved app, set `MS_CLIENT_ID` and register
 `https://<your host>/api/auth/microsoft/callback` as the redirect URI (or set
 `MS_REDIRECT_URI` to match); sign-in then opens in the browser with
-Authorization Code + PKCE. `MICROSOFT_SIGNIN=true` shows the optional website
-login button; account linking works with the same app either way. Private
+Authorization Code + PKCE. `MICROSOFT_SIGNIN=true` allows website login
+with Microsoft, which creates users without an invite; account linking works
+with the same app either way. Private
 self-hosting can instead set `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` to use
 Botcraft's public app ID with the legacy device-code flow (open
 `https://www.microsoft.com/link` and enter a code). That fallback is not
@@ -94,6 +95,37 @@ sh scripts/fetch-botcraft.sh
 
 `docker compose logs -f backend` and `docker compose logs -f botserver` show
 the logs. `docker compose down` stops the stack.
+
+### Several Minecraft versions (version workers)
+
+The stack above runs one BotServer for one Minecraft version. To offer several,
+use `docker-compose.workers.yml` **instead**. It starts a container per version
+when a bot needs it and stops it when idle.
+
+```bash
+# in deploy/.env: WORKER_VERSIONS=1.21.4,26.2 and DEFAULT_MC_VERSION=26.2
+sh build-workers.sh
+docker compose -f docker-compose.workers.yml up -d --build
+```
+
+- The website lists all versions as Tested, Built but untested, or Not
+  supported. Only versions with an image here can be picked.
+- Each version is its own image (`afkeeper-worker:<version>`), and each build
+  compiles Botcraft, so expect several minutes per version.
+- Only the small `worker-agent` service can reach Docker. It has no network and
+  accepts requests over a private socket from the backend, for allowed versions
+  only. Workers publish no ports, drop all capabilities and have a memory limit.
+- A crashed worker is restarted with its bots. After three crashes within ten
+  minutes its bots stay stopped, and the reason is shown on the bot.
+- `WORKER_ISOLATE_SMART=true` gives every Smart bot a container of its own.
+- Workers keep running while the backend restarts. `docker compose down` does
+  not stop them; remove them first with
+  `docker rm -f $(docker ps -aq --filter label=afkeeper.worker)`.
+- Both Compose files use the same `backend-data` volume when run from this
+  folder, so you can switch and keep users and accounts. Stop one stack before
+  you start the other.
+- After rebuilding a worker image, remove the running worker of that version so
+  the next bot starts the new image.
 
 ### TLS to BotServer
 
@@ -232,4 +264,5 @@ WantedBy=multi-user.target
   limits does not stop running bots; it blocks new bots, Smart commands without
   a Smart slot, and auto-restore beyond the limits.
 - The `botserver` image is built for one Minecraft version (`26.2` by default).
-  Change `BOTCRAFT_GAME_VERSION` in `.env` if your server runs another version.
+  Change `BOTCRAFT_GAME_VERSION` in `.env` if your server runs another version,
+  or use version workers to run several.

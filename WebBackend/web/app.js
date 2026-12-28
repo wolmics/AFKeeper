@@ -11,8 +11,11 @@ const state = {
   accounts: [],
   bots: [],
   source: null,
-  authTab: "login",
-  panel: "bots",
+  view: null,
+  accountId: null,
+  formFor: null,
+  busy: false,
+  chat: new Map(),
   flow: null,
   flowTimer: null,
   admin: null,
@@ -21,15 +24,10 @@ const state = {
   invitePurpose: "invite",
   msFlowId: null,
   msAuthError: null,
-  presets: [],
 };
 
-const FALLBACK_PRESETS = [
-  { slug: "starter", name: "Starter", max_accounts: 3, max_bots: 3, max_smart_bots: 0 },
-  { slug: "standard", name: "Standard", max_accounts: 10, max_bots: 6, max_smart_bots: 2 },
-  { slug: "full", name: "Full", max_accounts: 20, max_bots: 10, max_smart_bots: 10 },
-];
-
+const CHAT_LIMIT = 500;
+const DEFAULT_LOW_HEALTH = 6;
 const DEMO_LINK = "https://www.microsoft.com/link";
 
 function show(id) { $(id).classList.remove("hidden"); }
@@ -95,106 +93,87 @@ function showAuth() {
   state.accounts = [];
   state.bots = [];
   state.admin = null;
-  $("bots-list").replaceChildren();
-  $("accounts-body").replaceChildren();
+  state.accountId = null;
+  state.formFor = null;
+  state.chat.clear();
+  $("account-list").replaceChildren();
   $("chat-log").replaceChildren();
-  show("top-links");
-  hide("top-user");
-  document.querySelectorAll("#app-tabs button").forEach((button) => {
-    button.classList.toggle("active", button.dataset.panel === "bots");
-  });
+  $("chat-input").value = "";
   applyAuthMode();
 }
 
-function showApp() {
-  hide("auth-view");
-  hide("top-links");
-  show("app-view");
-  show("top-user");
-  switchPanel(state.panel);
-}
-
-function switchPanel(name) {
-  state.panel = name;
-  document.querySelectorAll("#app-tabs button").forEach((button) => {
-    button.classList.toggle("active", button.dataset.panel === name);
-  });
-  document.querySelectorAll("section[data-panel]").forEach((section) => {
-    section.classList.toggle("hidden", section.dataset.panel !== name);
-  });
-  if (name === "admin") loadAdmin().catch((error) => banner(error.message));
-}
-
-function switchAuthTab(name) {
-  if (name === "register" && state.health && !state.health.registration) name = "login";
-  state.authTab = name;
-  document.querySelectorAll("[data-auth-tab]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.authTab === name);
-  });
+function showForm(name) {
   $("login-form").classList.toggle("hidden", name !== "login");
   $("register-form").classList.toggle("hidden", name !== "register");
 }
 
-/* ---------- auth modes / presets / password policy ---------- */
+/* Views live in the URL hash, so every account panel has its own link:
+   #/account/<id>, #/add, #/settings, #/admin. */
+function route() {
+  if (!state.me) return;
+  const [, page, id] = location.hash.split("/");
+  let view = ["add", "settings", "admin"].includes(page) ? page : "account";
+  if (view === "admin" && !state.me.is_admin) view = "account";
+  if (view === "account") {
+    const wanted = state.accounts.find((account) => account.id === id)
+      || state.accounts.find((account) => account.id === state.accountId)
+      || state.accounts[0];
+    if (wanted) state.accountId = wanted.id;
+    else view = "add";
+  }
+  const changed = state.view !== view;
+  state.view = view;
 
-function presetList() {
-  return (state.health && state.health.presets) || state.presets || FALLBACK_PRESETS;
+  const inAccounts = view === "account" || view === "add";
+  $("view-account").classList.toggle("hidden", !inAccounts);
+  $("add-panel").classList.toggle("hidden", view !== "add");
+  $("account-panel").classList.toggle("hidden", view !== "account");
+  $("view-settings").classList.toggle("hidden", view !== "settings");
+  $("view-admin").classList.toggle("hidden", view !== "admin");
+  document.querySelectorAll("[data-nav]").forEach((link) => {
+    if (link.dataset.nav === (inAccounts ? "account" : view)) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+
+  renderSidebar();
+  if (view === "account") renderAccountPanel();
+  if (view === "admin" && changed) loadAdmin().catch((error) => banner(error.message));
 }
+
+/* ---------- signed-out forms ---------- */
 
 function fillPresetSelect(select, presets, selected = "starter") {
   select.replaceChildren();
   for (const preset of presets) {
     const option = document.createElement("option");
     option.value = preset.slug;
-    option.textContent = `${preset.name} — ${preset.max_accounts} accounts, ${preset.max_bots} bots, ${preset.max_smart_bots} Smart`;
+    option.textContent = `${preset.name} (${preset.max_accounts} / ${preset.max_bots} / ${preset.max_smart_bots})`;
+    option.title = `${preset.max_accounts} accounts, ${preset.max_bots} bots, ${preset.max_smart_bots} Smart bots`;
     select.append(option);
   }
   if ([...select.options].some((option) => option.value === selected)) select.value = selected;
 }
 
-function applyPasswordPolicy() {
-  const min = (state.health && state.health.password_min_length) || 10;
-  for (const id of [
-    "setup-password", "token-password", "token-confirm", "register-password",
-    "password-new", "password-confirm",
-  ]) {
-    const input = $(id);
-    if (input) {
-      input.minLength = min;
-      input.placeholder = `At least ${min} characters`;
-    }
-  }
-  const note = `At least ${min} characters.`;
-  text("setup-password-hint", `${note} The token is set by the server operator.`);
-  text("token-password-hint", `${note} The link works once.`);
-  text("register-password-hint", `${note} Passwords are stored as scrypt hashes.`);
-  text("password-note", `${note} Changing your password signs out your other devices and keeps this browser signed in.`);
+function passwordMin() {
+  return (state.health && state.health.password_min_length) || 10;
 }
 
 function applyHealthUi() {
   const health = state.health || {};
-  const registration = Boolean(health.registration);
-  $("demo-login-box").classList.toggle("hidden", !health.demo_mode);
+  $("demo-login-form").classList.toggle("hidden", !health.demo_mode);
   $("microsoft-login-box").classList.toggle("hidden", !health.microsoft_signin);
-  const loginHint = $("microsoft-login-hint");
-  if (loginHint) {
-    loginHint.textContent = health.microsoft_legacy
-      ? "Legacy private mode: uses Botcraft's public app with a device code. Open microsoft.com/link and enter the code shown. This is not phishing-resistant."
-      : "Opens Microsoft sign-in in this browser (Authorization Code + PKCE). Tokens stay encrypted on this server.";
+  $("microsoft-login-hint").classList.toggle("hidden", !health.microsoft_legacy);
+  $("to-register").classList.toggle("hidden", !health.registration);
+  if (!health.registration) showForm("login");
+  if (!$("demo-preset").options.length) {
+    fillPresetSelect($("demo-preset"), health.presets || [], "standard");
   }
-  $("auth-register-tab").classList.toggle("hidden", !registration);
-  $("hero-register-button").classList.toggle("hidden", !registration);
-  $("login-register-hint").classList.toggle("hidden", !registration);
-  $("invite-only-note").classList.toggle("hidden", registration);
-  fillPresetSelect($("demo-preset"), presetList(), $("demo-preset").value || "standard");
-  applyPasswordPolicy();
-  if (state.authTab === "register" && !registration) {
-    state.authTab = "login";
-    $("login-form").classList.remove("hidden");
-    $("register-form").classList.add("hidden");
-    document.querySelectorAll("[data-auth-tab]").forEach((button) => {
-      button.classList.toggle("active", button.dataset.authTab === "login");
-    });
+  for (const id of [
+    "setup-password", "token-password", "token-confirm", "register-password",
+    "password-new", "password-confirm",
+  ]) {
+    $(id).minLength = passwordMin();
+    $(id).placeholder = `At least ${passwordMin()} characters`;
   }
 }
 
@@ -266,7 +245,83 @@ async function submitTokenForm(event) {
   }
 }
 
-/* ---------- header / plan ---------- */
+/* ---------- user ---------- */
+
+function renderUser() {
+  const me = state.me;
+  const plan = me.plan;
+  const demo = Boolean(state.health && state.health.demo_mode);
+
+  text("top-name", me.display_name || me.email || "");
+  $("admin-link").classList.toggle("hidden", !me.is_admin);
+
+  text("settings-name", me.display_name || "None");
+  text("settings-email", me.email || "None");
+  text("settings-auth", me.has_password ? "Email and password" : demo ? "Demo" : "Microsoft");
+  text("limit-accounts", `${me.usage.accounts} of ${plan.max_accounts}`);
+  text("limit-bots", `${me.usage.bots} of ${plan.max_bots}`);
+  text("limit-smart", `${me.usage.smart_bots || 0} of ${plan.max_smart_bots}`);
+
+  $("password-form").classList.toggle("hidden", !me.has_password);
+  $("password-unavailable").classList.toggle("hidden", me.has_password);
+  text("password-unavailable", demo
+    ? "Demo users have no password."
+    : "You sign in with Microsoft, so there is no password to change here.");
+}
+
+async function loadMe() {
+  state.me = await api("/me");
+  state.accounts = state.me.accounts || [];
+  for (const id of state.chat.keys()) {
+    if (!state.accounts.some((account) => account.id === id)) state.chat.delete(id);
+  }
+  renderUser();
+  renderAddPanel();
+  route();
+}
+
+/* ---------- account list ---------- */
+
+const NAME_COLORS = ["#7db6ff", "#6fdc88", "#ffc857", "#ff9f6e", "#c3a6ff", "#ff94c2", "#5fd9d3", "#c9dd6a"];
+
+function hashText(value) {
+  let hash = 2166136261;
+  for (const char of value) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  hash = Math.imul(hash ^ (hash >>> 15), 2246822507);
+  return (hash ^ (hash >>> 13)) >>> 0;
+}
+
+function nameColor(name) {
+  return NAME_COLORS[hashText(name) % NAME_COLORS.length];
+}
+
+/* A small mirrored pixel pattern made from the name. Drawn here because real
+   skins would mean asking another website for every account. */
+function avatar(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 8 8");
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("class", "avatar");
+  svg.setAttribute("aria-hidden", "true");
+  const draw = (fill, d, opacity = 1) => {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("fill", fill);
+    path.setAttribute("fill-opacity", opacity);
+    path.setAttribute("d", d);
+    svg.append(path);
+  };
+  draw(nameColor(name), "M0 0h8v8h-8z");
+  const bits = hashText(name + "#");
+  let cells = "";
+  for (let index = 0; index < 18; index += 1) {
+    if (!((bits >>> index) & 1)) continue;
+    const x = 1 + (index % 3);
+    const y = 1 + Math.floor(index / 3);
+    cells += `M${x} ${y}h1v1h-1zM${7 - x} ${y}h1v1h-1z`;
+  }
+  draw("#10131d", cells, 0.72);
+  return svg;
+}
 
 function kindLabel(kind) {
   if (kind === "CONNECTION" || kind === "AFK") return "Connection";
@@ -274,455 +329,481 @@ function kindLabel(kind) {
   return kind || "?";
 }
 
-function kindOptionLabel(kind) {
-  return kind === "SMART"
-    ? "Smart — full client, accepts commands"
-    : "Connection — light, keeps the account online";
+function botFor(accountId) {
+  return state.bots.find((bot) => bot.account_id === accountId) || null;
 }
 
-function renderHeader() {
-  const me = state.me;
-  if (!me) return;
-  const plan = me.plan;
-
-  const isDemo = Boolean(state.health && state.health.demo_mode);
-  text("welcome-email", me.email || (isDemo ? "Demo account" : "Microsoft account"));
-  text("welcome-name", me.display_name || "Dashboard");
-  text("top-name", me.display_name || me.email || "");
-  const smartUsed = me.usage.smart_bots || 0;
-  text("usage", `${me.usage.accounts}/${plan.max_accounts} accounts · ${me.usage.bots}/${plan.max_bots} bots · ${smartUsed}/${plan.max_smart_bots} Smart`);
-  const atLimit = me.usage.accounts >= plan.max_accounts
-    || me.usage.bots >= plan.max_bots
-    || (plan.max_smart_bots > 0 && smartUsed >= plan.max_smart_bots);
-  $("usage").className = "usage" + (atLimit ? " at-limit" : "");
-
-  text("top-tier", plan.name);
-  $("top-tier").className = "chip" + (plan.max_smart_bots > 0 ? " accent" : "");
-
-  $("admin-tab").classList.toggle("hidden", !me.is_admin);
-  $("admin-shortcut").classList.toggle("hidden", !me.is_admin);
-
-  text("tier-summary", `${plan.name} plan: ${plan.max_accounts} accounts, ${plan.max_bots} bots, ${plan.max_smart_bots} Smart ${plan.max_smart_bots === 1 ? "slot" : "slots"} · ${plan.max_smart_bots > 0 ? "Connection and Smart bots" : "Connection bots only"} · low-health disconnect.`);
-
-  renderSettings();
+function isRunning(bot) {
+  return Boolean(bot) && bot.state !== "stopped";
 }
 
-function renderSettings() {
-  const me = state.me;
-  if (!me) return;
-  const isDemo = Boolean(state.health && state.health.demo_mode);
-  text("settings-name", me.display_name || "—");
-  text("settings-email", me.email || (isDemo ? "Demo account (no email)" : "Microsoft account (no email)"));
-  const plan = me.plan;
-  text("settings-plan", `${plan.name} · ${plan.max_accounts} accounts · ${plan.max_bots} bots · ${plan.max_smart_bots} Smart`);
-  text("settings-auth", me.has_password
-    ? "Email and password"
-    : isDemo ? "Demo sign-in" : "Microsoft sign-in");
+const STATE_LABELS = {
+  starting: "Starting",
+  connecting: "Connecting",
+  connected: "Online",
+  reconnecting: "Reconnecting",
+};
 
-  const hasPassword = Boolean(me.has_password);
-  $("password-form").classList.toggle("hidden", !hasPassword);
-  $("password-unavailable").classList.toggle("hidden", hasPassword);
-  text("password-unavailable", isDemo
-    ? "Demo accounts have no password. Register an email + password account to use this form."
-    : "This account signs in with Microsoft. It has no password to change.");
+/* A bot that left at low health stays in the list as "stopped" with a reason. */
+function describeState(account, bot) {
+  if (isRunning(bot)) return { label: STATE_LABELS[bot.state] || bot.state, css: "state-" + bot.state };
+  if (account.reauth_required) return { label: "Sign-in expired", css: "state-problem" };
+  if (bot && bot.error) return { label: "Stopped", css: "state-problem" };
+  return { label: "Offline", css: "" };
 }
 
-function renderAccounts() {
-  const me = state.me;
-  if (!me) return;
-  const plan = me.plan;
-  const accounts = me.accounts || [];
-  state.accounts = accounts;
+function renderSidebar() {
+  const plan = state.me.plan;
+  text("account-usage", `${state.accounts.length}/${plan.max_accounts}`);
+  if (state.view === "add") $("add-link").setAttribute("aria-current", "page");
+  else $("add-link").removeAttribute("aria-current");
 
-  text("account-usage", `${accounts.length}/${plan.max_accounts}`);
-  $("accounts-empty").classList.toggle("hidden", accounts.length > 0);
-  $("accounts-table").classList.toggle("hidden", accounts.length === 0);
+  const rows = state.accounts.map((account) => ({
+    id: account.id,
+    name: account.mc_name,
+    selected: state.view === "account" && account.id === state.accountId,
+    ...describeState(account, botFor(account.id)),
+  }));
+  // Status arrives every second; rebuilding would drop focus and clicks.
+  const list = $("account-list");
+  const signature = JSON.stringify(rows);
+  if (list.dataset.signature === signature && list.children.length === rows.length) return;
+  list.dataset.signature = signature;
+  const focused = document.activeElement && document.activeElement.dataset.account;
+  list.replaceChildren(...rows.map((row) => {
+    const link = document.createElement("a");
+    link.href = `#/account/${row.id}`;
+    link.dataset.account = row.id;
+    if (row.selected) link.setAttribute("aria-current", "page");
+    const name = document.createElement("b");
+    name.textContent = row.name;
+    const status = document.createElement("small");
+    status.className = "state " + row.css;
+    status.textContent = row.label;
+    const label = document.createElement("span");
+    label.append(name, status);
+    link.append(avatar(row.name), label);
+    return link;
+  }));
+  if (focused) list.querySelector(`[data-account="${focused}"]`)?.focus();
+  // On a phone the list scrolls sideways; keep the open account in view.
+  const current = list.querySelector("[aria-current]");
+  if (current) list.scrollLeft = current.offsetLeft - list.offsetLeft;
+}
 
-  const body = $("accounts-body");
-  body.replaceChildren();
-  for (const account of accounts) {
-    const row = document.createElement("tr");
+function renderAddPanel() {
+  const health = state.health || {};
+  const full = state.accounts.length >= state.me.plan.max_accounts;
+  $("demo-account-form").classList.toggle("hidden", !health.demo_mode);
+  $("demo-account-form").querySelector("button").disabled = full;
+  $("add-account").classList.toggle("hidden", Boolean(health.demo_mode));
+  $("add-account").disabled = full || !health.microsoft_auth;
 
-    const name = document.createElement("td");
-    const strong = document.createElement("strong");
-    strong.textContent = account.mc_name;
-    name.append(strong);
-    const uuid = document.createElement("div");
-    uuid.className = "mono muted";
-    uuid.textContent = account.mc_uuid;
-    name.append(uuid);
-
-    const source = document.createElement("td");
-    source.textContent = account.auth_source === "botcraft"
-      ? "Botcraft (old)"
-      : account.auth_source === "demo"
-        ? "Simulated"
-        : account.auth_source === "pkce"
-          ? "Microsoft sign-in"
-          : "Microsoft (legacy)";
-
-    const status = document.createElement("td");
-    if (account.reauth_required) {
-      status.textContent = "Needs re-link";
-      status.className = "state-reconnecting";
-    } else if (account.auth_source === "demo") {
-      status.textContent = "Simulated";
-    } else {
-      status.textContent = "Linked";
-      status.className = "state-connected";
-    }
-
-    const session = document.createElement("td");
-    if (account.auth_source === "demo") {
-      session.textContent = "None";
-      session.className = "muted";
-    } else if (account.mc_token_expires_at) {
-      session.textContent = new Date(account.mc_token_expires_at * 1000).toLocaleString();
-    } else {
-      session.textContent = "Unknown";
-    }
-
-    const actions = document.createElement("td");
-    const remove = document.createElement("button");
-    remove.className = "danger";
-    remove.textContent = "Remove";
-    remove.onclick = async () => {
-      if (!confirm(`Remove ${account.mc_name}?`)) return;
-      try {
-        await api(`/accounts/${account.id}`, { method: "DELETE" });
-        banner(`${account.mc_name} removed.`, "ok", true);
-        await loadMe();
-      } catch (error) {
-        banner(error.message);
-      }
-    };
-    actions.append(remove);
-
-    row.append(name, source, status, session, actions);
-    body.append(row);
-  }
-
-  const full = accounts.length >= plan.max_accounts;
-  const health = state.health;
-  const demo = Boolean(health && health.demo_mode);
-  const canLink = Boolean(health && health.microsoft_auth && !demo);
-  $("add-account").classList.toggle("hidden", demo);
-  $("add-account").disabled = full || !canLink;
-  $("add-account").textContent = full
-    ? `Account limit reached (${plan.max_accounts})`
-    : canLink ? "Link a Minecraft account" : "Minecraft sign-in is not configured";
-
-  if (!health) {
-    text("account-note", "Loading sign-in capabilities…");
-  } else if (demo) {
-    text("account-note", "Demo mode: create simulated accounts below. No Microsoft sign-in is involved.");
+  let note = "Sign in with the Microsoft account that owns Minecraft: Java Edition.";
+  if (full) {
+    note = `You have reached your limit of ${state.me.plan.max_accounts} accounts. An admin can raise it.`;
+  } else if (health.demo_mode) {
+    note = "Demo mode: the account and its bot are simulated.";
   } else if (!health.microsoft_auth) {
-    text("account-note",
-      "Minecraft account linking is off. Set MS_CLIENT_ID and MS_REDIRECT_URI for an approved " +
-      "Microsoft app, or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for the private legacy device-code fallback.");
+    note = "Microsoft sign-in is not set up on this server. The operator has to set MS_CLIENT_ID "
+      + "and MS_REDIRECT_URI, or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for private use.";
   } else if (health.microsoft_legacy) {
-    text("account-note",
-      "Legacy private mode: sign-in uses Botcraft's public app ID and a device code. This is not " +
-      "phishing-resistant. Set MS_CLIENT_ID to use an approved app with browser sign-in.");
-  } else {
-    text("account-note",
-      "Microsoft sign-in opens in this browser with Authorization Code + PKCE. Refresh and Minecraft " +
-      "tokens are stored encrypted in this site's database; BotServer receives only short-lived " +
-      "Minecraft tokens.");
+    note += " You get a code to enter on Microsoft's page.";
   }
-
-  $("demo-account-form").classList.toggle("hidden", !demo);
-
-  renderAccountOptions();
+  text("account-note", note);
 }
 
-function renderAccountOptions() {
-  const select = $("start-account");
-  const previous = select.value;
+/* ---------- account panel ---------- */
+
+function currentAccount() {
+  return state.accounts.find((account) => account.id === state.accountId) || null;
+}
+
+function renderAccountPanel() {
+  const account = currentAccount();
+  if (!account) return;
+  const switched = state.formFor !== account.id;
+  if (switched) {
+    fillBotForm(account);
+    $("chat-input").value = "";
+    renderChat();
+    loadChat(account.id);
+  }
+  renderStatus(account);
+  updateFormState();
+}
+
+function renderStatus(account) {
+  const bot = botFor(account.id);
+  const running = isRunning(bot);
+  const { label, css } = describeState(account, bot);
+  if ($("account-name").textContent !== account.mc_name || !$("account-avatar").firstChild) {
+    $("account-avatar").replaceChildren(avatar(account.mc_name));
+  }
+  text("account-name", account.mc_name);
+  text("bot-state", label);
+  $("bot-state").className = "pill " + css;
+
+  const stop = $("stop-button");
+  stop.classList.toggle("hidden", !running);
+  stop.disabled = state.busy;
+
+  const lastRun = account.last_run;
+  let problem = "";
+  if (account.reauth_required) {
+    problem = "Microsoft sign-in for this account has expired. Remove it and add it again.";
+  } else if (bot && bot.error) {
+    problem = bot.error;
+  } else if (!bot && lastRun && lastRun.error) {
+    problem = lastRun.error;
+  }
+  $("bot-error").classList.toggle("hidden", !problem);
+  text("bot-error", problem ? problem[0].toUpperCase() + problem.slice(1) : "");
+
+  const settings = bot || lastRun;
+  const hasHealth = running && bot.health !== null && bot.health !== undefined;
+  const health = hasHealth ? Number(bot.health) : 0;
+  const low = settings ? settings.low_health_disconnect : 0;
+  $("fact-health-row").classList.toggle("hidden", !hasHealth);
+  text("fact-health", `${health.toFixed(1)} / 20`);
+  const meter = $("health-meter");
+  meter.classList.toggle("low", low > 0 && health <= low + 2);
+  meter.firstElementChild.style.width = `${Math.max(0, Math.min(100, health * 5))}%`;
+  text("fact-low", !settings ? "Not set" : low > 0 ? `${low} health` : "Off");
+  text("fact-server", settings ? `${settings.host}:${settings.port}` : "None yet");
+  const pos = running && bot.pos;
+  $("fact-pos-row").classList.toggle("hidden", !pos);
+  if (pos) {
+    text("fact-pos", pos.map((value) => Math.round(value * 10) / 10).join(", ")
+      + (bot.following ? " (following)" : ""));
+  }
+  text("fact-kind", settings
+    ? kindLabel(settings.kind) + (settings.mc_version ? `, ${settings.mc_version}` : "")
+    : "None yet");
+
+  renderChatInput(bot);
+
+  const demo = account.auth_source === "demo";
+  text("account-link-state", demo
+    ? "Simulated account."
+    : account.auth_source === "botcraft"
+      ? "Linked with an old sign-in method."
+      : `Linked ${new Date(account.created_at * 1000).toLocaleDateString()}. Removing it deletes its stored sign-in.`);
+  $("remove-account").disabled = running || state.busy;
+  $("remove-account").title = running ? "Stop the bot first" : "";
+}
+
+function renderChatInput(bot) {
+  const smart = isRunning(bot) && bot.kind === "SMART";
+  const allowed = state.me.plan.can_send_commands;
+  const ready = smart && allowed && bot.state === "connected";
+  $("chat-input").disabled = !ready;
+  $("chat-send").disabled = !ready;
+  $("actions").classList.toggle("hidden", !(smart && allowed));
+  for (const button of $("actions").querySelectorAll("button")) button.disabled = !ready;
+
+  let note = "Start with / to run a server command, for example /home.";
+  if (!isRunning(bot)) note = "Start the bot to use chat.";
+  else if (!allowed) note = "Read-only: an admin has to allow you Smart bots before you can write.";
+  else if (!smart) note = "Read-only: Connection bots cannot write. Change the bot type to Smart.";
+  else if (!ready) note = "You can write as soon as the bot is online.";
+  text("chat-note", note);
+}
+
+/* ---------- bot settings ---------- */
+
+function versionInfo(version) {
+  const list = (state.health && state.health.bot_server.version_support) || [];
+  return list.find((entry) => entry.version === version);
+}
+
+const VERSION_LABELS = {
+  tested: "Tested",
+  untested: "Built but untested",
+  unsupported: "Not supported",
+};
+
+function renderVersions() {
+  const server = state.health.bot_server;
+  const select = $("start-version");
+  // Rebuilding closes an open list, so only do it when something changed.
+  const signature = JSON.stringify([server.mc_version, server.version_support]);
+  if (select.dataset.signature === signature) return;
+  select.dataset.signature = signature;
+  const previous = select.value || select.dataset.wanted;
+  const groups = { tested: [], untested: [], unsupported: [] };
+  for (const entry of server.version_support) groups[entry.status].push(entry);
+
   select.replaceChildren();
-  for (const account of state.accounts) {
-    const option = document.createElement("option");
-    option.value = account.id;
-    option.textContent = account.mc_name + (account.reauth_required ? " (needs re-link)" : "");
-    option.disabled = account.reauth_required;
-    select.append(option);
+  for (const [status, entries] of Object.entries(groups)) {
+    if (entries.length === 0) continue;
+    const group = document.createElement("optgroup");
+    group.label = VERSION_LABELS[status];
+    group.disabled = status === "unsupported";
+    for (const entry of entries) {
+      const option = document.createElement("option");
+      option.value = entry.version;
+      option.textContent = entry.version;
+      group.append(option);
+    }
+    select.append(group);
   }
-  if (previous && state.accounts.some((account) => account.id === previous && !account.reauth_required)) {
-    select.value = previous;
-  }
-
-  updateStartNote();
+  selectVersion(previous);
 }
 
-function applyPlanToForm() {
-  if (!state.me) return;
-  const plan = state.me.plan;
-  const kind = $("start-kind");
-  const previous = kind.value;
-  kind.replaceChildren();
-
-  for (const allowed of plan.allowed_kinds) {
-    const option = document.createElement("option");
-    option.value = allowed;
-    option.textContent = kindOptionLabel(allowed);
-    kind.append(option);
-  }
-  if (plan.allowed_kinds.includes(previous)) kind.value = previous;
-
-  const low = $("start-low-health");
-  low.disabled = !plan.low_health_disconnect;
-  if (!plan.low_health_disconnect) low.value = "0";
-  updateStartNote();
+function selectVersion(version) {
+  const server = state.health ? state.health.bot_server : { mc_versions: [] };
+  const select = $("start-version");
+  select.dataset.wanted = version || "";
+  select.value = server.mc_versions.includes(version) ? version : server.mc_version || "";
+  updateVersionNote();
 }
 
-function updateStartNote() {
-  if (!state.me) return;
-  const plan = state.me.plan;
-  const usage = state.me.usage;
-  const smartUsed = usage.smart_bots || 0;
-  const smartFull = plan.max_smart_bots > 0 && smartUsed >= plan.max_smart_bots;
-  const kind = $("start-kind");
-  const smartOption = [...kind.options].find((option) => option.value === "SMART");
-  if (smartOption) {
-    smartOption.disabled = smartFull && kind.value !== "SMART";
-    smartOption.textContent = smartFull
-      ? `Smart — Smart limit reached (${plan.max_smart_bots})`
-      : kindOptionLabel("SMART");
-  }
-  if (smartFull && kind.value === "SMART") kind.value = "CONNECTION";
-
-  const atBotLimit = usage.bots >= plan.max_bots;
-  $("start-bot-form").querySelector("button[type=submit]").disabled =
-    state.accounts.length === 0 || atBotLimit;
+function updateVersionNote() {
+  if (!state.health) return;
+  const info = versionInfo($("start-version").value);
   let note = "";
-  if (state.accounts.length === 0) {
-    note = "Link a Minecraft account first.";
-  } else if (atBotLimit) {
-    note = `You already run the maximum ${plan.max_bots} bots for your plan.`;
-  } else if (plan.max_smart_bots === 0) {
-    note = "Your plan does not include Smart bots. Connection bots are available.";
-  } else if (smartFull) {
-    note = `All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start a Connection bot.`;
-  } else {
-    note = `Smart bots: ${smartUsed}/${plan.max_smart_bots} slots in use.`;
-  }
-  text("start-note", note);
+  if (!info) note = "No version is available while the bot server is offline.";
+  else if (state.health.demo_mode) note = "";
+  else if (info.status === "untested") note = "Untested: it may not connect or may behave wrongly.";
+  text("version-note", note);
 }
 
-/* ---------- bots ---------- */
+function savedSettings(account) {
+  return botFor(account.id) || account.last_run;
+}
+
+function fillBotForm(account) {
+  state.formFor = account.id;
+  const saved = savedSettings(account);
+  $("start-host").value = saved ? saved.host : "";
+  $("start-port").value = saved ? saved.port : 25565;
+  $("start-low-health").value = saved ? saved.low_health_disconnect : DEFAULT_LOW_HEALTH;
+  fillKinds(saved ? saved.kind : "CONNECTION");
+  selectVersion(saved ? saved.mc_version : null);
+}
+
+function fillKinds(selected) {
+  const select = $("start-kind");
+  if (!select.options.length) {
+    for (const kind of ["CONNECTION", "SMART"]) {
+      const option = document.createElement("option");
+      option.value = kind;
+      option.textContent = kindLabel(kind);
+      select.append(option);
+    }
+  }
+  select.value = selected === "SMART" && state.me.plan.max_smart_bots > 0 ? "SMART" : "CONNECTION";
+}
+
+function formSettings() {
+  return {
+    host: $("start-host").value.trim(),
+    port: Number($("start-port").value),
+    kind: $("start-kind").value,
+    mc_version: $("start-version").value || null,
+    low_health_disconnect: Number($("start-low-health").value) || 0,
+  };
+}
+
+function updateFormState() {
+  const account = currentAccount();
+  if (!account) return;
+  const plan = state.me.plan;
+  const bot = botFor(account.id);
+  const running = isRunning(bot);
+  const others = state.bots.filter((item) => item.account_id !== account.id);
+  const smartFree = plan.max_smart_bots - others.filter((item) => item.kind === "SMART").length;
+
+  const kind = $("start-kind").value;
+  const smartOption = $("start-kind").querySelector('option[value="SMART"]');
+  smartOption.disabled = smartFree <= 0 && kind !== "SMART";
+  let kindNote = kind === "SMART"
+    ? "Can write in chat, follow players and walk."
+    : "Stays online and reads chat. Uses less memory.";
+  if (plan.max_smart_bots === 0) kindNote += " An admin has to allow you Smart bots.";
+  else if (smartFree <= 0) kindNote += ` All ${plan.max_smart_bots} of your Smart bots are in use.`;
+  text("kind-note", kindNote);
+
+  const settings = formSettings();
+  const changed = !running || Object.keys(settings).some((key) => settings[key] !== bot[key]);
+  let blocked = "";
+  if (account.reauth_required) blocked = "Sign in again before you start this account.";
+  else if (others.length >= plan.max_bots) blocked = `You already run ${plan.max_bots} bots, which is your limit.`;
+  else if (kind === "SMART" && smartFree <= 0) blocked = "No Smart bot is free.";
+
+  const button = $("start-button");
+  button.textContent = state.busy ? "Working…" : running ? "Save and reconnect" : "Start";
+  button.disabled = state.busy || Boolean(blocked) || !changed;
+  // Next to the field, so nobody has to look for the button further down.
+  const lowSave = $("low-save");
+  lowSave.classList.toggle("hidden",
+    !running || settings.low_health_disconnect === bot.low_health_disconnect);
+  lowSave.disabled = button.disabled;
+  text("start-note", blocked || (running && changed ? "The bot leaves the server for a moment and joins again." : ""));
+}
+
+async function withBusy(action) {
+  if (state.busy) return;
+  state.busy = true;
+  clearBanner();
+  route();
+  try {
+    await action();
+  } catch (error) {
+    if (error.status === 401) {
+      showAuth();
+      banner("Sign in again.");
+    } else {
+      banner(error.message);
+    }
+  } finally {
+    state.busy = false;
+    if (state.me) {
+      await Promise.allSettled([loadBots(), loadMe()]);
+      route();
+    }
+  }
+}
+
+function startBot(event) {
+  event.preventDefault();
+  const account = currentAccount();
+  if (!account) return;
+  const settings = formSettings();
+  withBusy(async () => {
+    // A bot keeps the settings it was started with, so changing them means
+    // replacing it. A bot that left at low health also has to go first.
+    const old = botFor(account.id);
+    if (old) await api(`/bots/${old.bot_id}`, { method: "DELETE" });
+    await api("/bots", {
+      method: "POST",
+      body: JSON.stringify({ account_id: account.id, ...settings }),
+    });
+  });
+}
+
+function stopBot() {
+  const bot = botFor(state.accountId);
+  if (!bot) return;
+  withBusy(() => api(`/bots/${bot.bot_id}`, { method: "DELETE" }));
+}
+
+function removeAccount() {
+  const account = currentAccount();
+  if (!account || !confirm(`Remove ${account.mc_name}? Its stored sign-in is deleted.`)) return;
+  withBusy(async () => {
+    const bot = botFor(account.id);
+    if (bot) await api(`/bots/${bot.bot_id}`, { method: "DELETE" });
+    await api(`/accounts/${account.id}`, { method: "DELETE" });
+    state.accountId = null;
+    banner(`${account.mc_name} removed.`, "ok", true);
+  });
+}
 
 async function loadBots() {
   try {
     state.bots = await api("/bots");
-    renderBots();
-    renderCommandOptions();
+    if (state.me) route();
   } catch (error) {
     if (error.status === 401) showAuth();
     else banner(error.message);
   }
 }
 
-function renderBots() {
-  const list = $("bots-list");
-  list.replaceChildren();
-  $("bots-empty").classList.toggle("hidden", state.bots.length > 0);
+/* ---------- chat and commands ---------- */
 
-  const names = new Map(state.accounts.map((account) => [account.id, account.mc_name]));
+function chatLines(accountId) {
+  if (!state.chat.has(accountId)) state.chat.set(accountId, []);
+  return state.chat.get(accountId);
+}
 
-  for (const bot of state.bots) {
-    const card = document.createElement("article");
-    card.className = "bot-card";
-
-    const head = document.createElement("div");
-    head.className = "bot-head";
-    const title = document.createElement("div");
-    const name = document.createElement("strong");
-    name.textContent = bot.name || "Connecting…";
-    const sub = document.createElement("div");
-    sub.className = "muted";
-    sub.textContent = `${names.get(bot.account_id) || bot.account_id} · ${kindLabel(bot.kind)} · ${bot.host}:${bot.port}${bot.mc_version ? ` · MC ${bot.mc_version}` : ""}`;
-    title.append(name, sub);
-
-    const pill = document.createElement("span");
-    pill.className = "state-pill state-" + bot.state;
-    pill.textContent = bot.state;
-    head.append(title, pill);
-
-    const health = document.createElement("div");
-    health.className = "health";
-    const healthValue = bot.health === null || bot.health === undefined ? 0 : Number(bot.health);
-    const bar = document.createElement("div");
-    bar.className = "health-bar";
-    const fill = document.createElement("span");
-    fill.style.width = `${Math.max(0, Math.min(100, (healthValue / 20) * 100))}%`;
-    fill.className = healthValue <= (bot.low_health_disconnect || 0) && bot.low_health_disconnect > 0
-      ? "low"
-      : "";
-    bar.append(fill);
-    const healthText = document.createElement("span");
-    healthText.className = "muted";
-    healthText.textContent = bot.health === null || bot.health === undefined
-      ? "health —"
-      : `${healthValue.toFixed(1)} / 20`;
-    health.append(bar, healthText);
-
-    const meta = document.createElement("div");
-    meta.className = "bot-meta";
-    const pos = document.createElement("span");
-    pos.textContent = bot.pos ? `pos ${bot.pos.map((v) => Math.round(v * 10) / 10).join(", ")}` : "pos —";
-    const low = document.createElement("span");
-    low.textContent = bot.low_health_disconnect > 0
-      ? `disconnect ≤ ${bot.low_health_disconnect} hp`
-      : "low-health disconnect off";
-    const following = document.createElement("span");
-    if (bot.following) following.textContent = "following";
-    meta.append(pos, low);
-    if (bot.following) meta.append(following);
-
-    const footer = document.createElement("div");
-    footer.className = "bot-foot";
-    const stop = document.createElement("button");
-    stop.className = "danger";
-    stop.textContent = "Stop";
-    stop.onclick = async () => {
-      if (!confirm(`Stop ${bot.bot_id}?`)) return;
-      try {
-        await api(`/bots/${bot.bot_id}`, { method: "DELETE" });
-        banner("Client stopped.", "ok", true);
-        await Promise.all([loadBots(), loadMe()]);
-      } catch (error) {
-        banner(error.message);
-      }
-    };
-    if (bot.kind === "SMART") {
-      const cancel = document.createElement("button");
-      cancel.className = "ghost";
-      cancel.textContent = "Cancel action";
-      cancel.disabled = bot.state !== "connected"
-        || !(bot.capabilities || []).includes("cancel");
-      cancel.onclick = async () => {
-        try {
-          await api(`/bots/${bot.bot_id}/commands`, {
-            method: "POST",
-            body: JSON.stringify({ action: "cancel" }),
-          });
-          banner("Cancel sent.", "ok", true);
-          await loadBots();
-        } catch (error) {
-          banner(error.message);
-        }
-      };
-      footer.append(cancel);
-    }
-    footer.append(stop);
-
-    if (bot.error) {
-      const error = document.createElement("p");
-      error.className = "error";
-      error.textContent = bot.error;
-      footer.append(error);
-    }
-
-    card.append(head, health, meta, footer);
-    list.append(card);
+function chatRow(line) {
+  const row = document.createElement("p");
+  if (line.system) row.className = "system";
+  const time = document.createElement("time");
+  time.textContent = new Date(line.at * 1000)
+    .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " ";
+  row.append(time);
+  if (!line.system) {
+    const sender = document.createElement("b");
+    sender.textContent = `${line.sender || "?"}: `;
+    sender.style.color = nameColor(line.sender || "?");
+    row.append(sender);
   }
+  row.append(line.message);
+  return row;
 }
 
-async function loadMe() {
-  state.me = await api("/me");
-  renderHeader();
-  renderAccounts();
-  applyPlanToForm();
-  renderBots();
-  renderCommandOptions();
-}
-
-/* ---------- chat / commands ---------- */
-
-function appendChat(message, sender, system = false) {
+function renderChat() {
   const log = $("chat-log");
-  const line = document.createElement("div");
-  line.className = "chat-line" + (system ? " system" : "");
-
-  const time = document.createElement("span");
-  time.className = "muted mono";
-  time.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-
-  const who = document.createElement("strong");
-  who.textContent = system ? "server" : (sender || "?");
-
-  const body = document.createElement("span");
-  body.textContent = message;
-
-  line.append(time, who, body);
-  log.append(line);
-  while (log.children.length > 500) log.firstChild.remove();
+  const lines = chatLines(state.accountId);
+  if (lines.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No chat yet.";
+    log.replaceChildren(empty);
+    return;
+  }
+  log.replaceChildren(...lines.map(chatRow));
   log.scrollTop = log.scrollHeight;
 }
 
-function renderCommandOptions() {
-  if (!state.me) return;
-  const plan = state.me.plan;
-  const allowed = plan.can_send_commands;
+function addChat(accountId, line) {
+  const lines = chatLines(accountId);
+  if (line.id && lines.some((item) => item.id === line.id)) return;
+  lines.push(line);
+  if (lines.length > CHAT_LIMIT) lines.shift();
+  if (accountId !== state.accountId) return;
 
-  $("command-form").classList.toggle("hidden", !allowed);
-  $("readonly-commands").classList.toggle("hidden", allowed);
-  if (!allowed) {
-    text("readonly-commands",
-      "Your plan does not include Smart bots: you can watch chat, but follow/goto/say/cancel " +
-      "need at least one Smart bot slot. An admin can raise your limit.");
+  const log = $("chat-log");
+  if (lines.length === 1) {
+    renderChat();
     return;
   }
-
-  const select = $("command-bot");
-  const previous = select.value;
-  const active = state.bots.filter((bot) => bot.kind === "SMART");
-  select.replaceChildren();
-  for (const bot of active) {
-    const option = document.createElement("option");
-    option.value = bot.bot_id;
-    option.textContent = `${bot.name || bot.bot_id} (${bot.state})`;
-    select.append(option);
-  }
-  if (previous && active.some((bot) => bot.bot_id === previous)) select.value = previous;
-
-  $("command-form").querySelector("button").disabled = active.length === 0;
-  $("command-hint").textContent = active.length
-    ? "Commands are queued by BotServer while the Smart bot is connected. Cancel stops the current action and drops waiting commands."
-    : "Start a Smart bot to use commands.";
+  // Keep the place of someone who scrolled up to read.
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.append(chatRow(line));
+  while (log.children.length > lines.length) log.firstChild.remove();
+  if (atEnd) log.scrollTop = log.scrollHeight;
 }
 
-function syncCommandFields() {
-  const action = $("command-action").value;
-  document.querySelectorAll(".cmd-field").forEach((field) => {
-    field.classList.toggle("hidden", field.dataset.for !== action);
-  });
-}
-
-async function sendCommand(event) {
-  event.preventDefault();
-  const botId = $("command-bot").value;
-  if (!botId) return;
-
-  const action = $("command-action").value;
-  const payload = { action };
-  if (action === "follow") payload.player = $("follow-player").value.trim();
-  if (action === "goto") {
-    payload.x = Number($("goto-x").value);
-    payload.y = Number($("goto-y").value);
-    payload.z = Number($("goto-z").value);
-  }
-  if (action === "say") payload.message = $("say-message").value;
-
+async function loadChat(accountId) {
+  let history;
   try {
-    await api(`/bots/${botId}/commands`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    banner(`Command "${action}" queued.`, "ok", true);
+    history = await api(`/accounts/${accountId}/chat`);
+  } catch {
+    return; // live chat still works without the history
+  }
+  const lines = chatLines(accountId);
+  const known = new Set(lines.map((line) => line.id));
+  const missing = history.filter((line) => !known.has(line.id));
+  if (missing.length === 0) return;
+  const merged = [...lines, ...missing].sort((a, b) => (a.id || 0) - (b.id || 0)).slice(-CHAT_LIMIT);
+  state.chat.set(accountId, merged);
+  if (accountId === state.accountId) renderChat();
+}
+
+async function sendCommand(payload) {
+  const bot = botFor(state.accountId);
+  if (!bot) return false;
+  try {
+    await api(`/bots/${bot.bot_id}/commands`, { method: "POST", body: JSON.stringify(payload) });
+    clearBanner();
+    return true;
   } catch (error) {
     banner(error.message);
+    return false;
   }
+}
+
+async function sendChat(event) {
+  event.preventDefault();
+  const input = $("chat-input");
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = "";
+  if (!await sendCommand({ action: "say", message }) && !input.value) input.value = message;
 }
 
 /* ---------- Microsoft sign-in flows (browser PKCE or legacy device code) ---------- */
@@ -804,11 +885,16 @@ async function finishFlow(flow) {
   closeFlow(false);
   if (flow.kind === "microsoft-login") {
     await enterApp();
-    banner("Signed in.", "ok", true);
     return;
   }
   await loadMe();
-  banner("Minecraft account linked.", "ok", true);
+  openNewestAccount();
+}
+
+function openNewestAccount() {
+  const newest = state.accounts.reduce(
+    (best, account) => (!best || account.created_at >= best.created_at ? account : best), null);
+  if (newest) location.hash = `#/account/${newest.id}`;
 }
 
 async function pollFlow() {
@@ -858,22 +944,6 @@ async function loadAdmin() {
   renderAdmin();
 }
 
-function statCard(label, value, sub = "") {
-  const card = document.createElement("div");
-  card.className = "stat";
-  const valueElement = document.createElement("strong");
-  valueElement.textContent = value;
-  const labelElement = document.createElement("span");
-  labelElement.textContent = label;
-  card.append(valueElement, labelElement);
-  if (sub) {
-    const subElement = document.createElement("small");
-    subElement.textContent = sub;
-    card.append(subElement);
-  }
-  return card;
-}
-
 function auditDetailText(detail) {
   if (!detail || typeof detail !== "object") return "";
   return Object.entries(detail).map(([key, value]) => {
@@ -894,28 +964,30 @@ function showAdminLink(purpose, url, expiresAt, who) {
   text("admin-link-note", `${what} for ${who}. It works once and expires ${when}. Send it to the user directly; it is shown only now.`);
 }
 
+function adminFact(label, value) {
+  const item = document.createElement("div");
+  const term = document.createElement("dt");
+  term.textContent = label;
+  const detail = document.createElement("dd");
+  detail.textContent = value;
+  item.append(term, detail);
+  return item;
+}
+
 function renderAdmin() {
   const data = state.admin;
   if (!data) return;
-  state.presets = data.presets || state.presets;
-  const usersStats = data.stats.users;
-  const byPreset = Object.entries(usersStats.by_preset || {})
-    .map(([key, value]) => `${value} ${key}`).join(" · ");
-  const stats = $("admin-stats");
-  stats.replaceChildren(
-    statCard("Users", usersStats.total, `${usersStats.active} active · ${usersStats.invited} invited · ${usersStats.disabled} disabled`),
-    statCard("Admins", usersStats.admins),
-    statCard("Pending resets", usersStats.reset_required),
-    statCard("Accounts", data.stats.accounts),
-    statCard("Running bots", data.stats.bots.running, Object.entries(data.stats.bots.by_state).map(([key, value]) => `${key} ${value}`).join(" · ")),
-    statCard("BotServer", data.bot_server.connected ? "connected" : "offline", `${data.bot_server.bots} bots · MC ${data.bot_server.mc_version || "?"} · ${data.bot_server.features.join(", ") || "no features"}`),
-    statCard("Uptime", `${Math.floor(data.uptime_s / 3600)}h ${Math.floor((data.uptime_s % 3600) / 60)}m`),
-    statCard("New in 24h", usersStats.new_24h, byPreset),
+  const users = data.stats.users;
+  $("admin-stats").replaceChildren(
+    adminFact("Users", `${users.active} active, ${users.invited} invited, ${users.disabled} disabled`),
+    adminFact("Minecraft accounts", data.stats.accounts),
+    adminFact("Running bots", data.stats.bots.running),
+    adminFact("Bot server", data.bot_server.connected ? "Connected" : "Offline"),
+    adminFact("Minecraft versions", (data.bot_server.mc_versions || []).join(", ") || "None"),
+    adminFact("Uptime", `${Math.floor(data.uptime_s / 3600)} h ${Math.floor((data.uptime_s % 3600) / 60)} min`),
   );
 
   fillPresetSelect($("admin-create-preset"), data.presets, $("admin-create-preset").value || "starter");
-
-  text("admin-updated", new Date(data.generated_at * 1000).toLocaleTimeString());
 
   $("admin-bots-empty").classList.toggle("hidden", data.bots.length > 0);
   $("admin-bots-table").classList.toggle("hidden", data.bots.length === 0);
@@ -924,23 +996,21 @@ function renderAdmin() {
   for (const bot of data.bots) {
     const row = document.createElement("tr");
     const cells = [
-      bot.bot_id,
-      bot.owner_email || bot.owner_name || "—",
       bot.mc_name || bot.account_id,
+      bot.owner_email || bot.owner_name || "—",
       `${bot.host}:${bot.port}`,
       kindLabel(bot.kind),
       bot.mc_version || "—",
       bot.state,
       bot.health === null || bot.health === undefined ? "—" : Number(bot.health).toFixed(1),
-      bot.low_health_disconnect > 0 ? `≤ ${bot.low_health_disconnect}` : "off",
+      bot.low_health_disconnect > 0 ? bot.low_health_disconnect : "off",
       bot.error || "",
     ];
     for (const [index, value] of cells.entries()) {
       const cell = document.createElement("td");
       cell.textContent = value;
-      if (index === 5) cell.title = (bot.capabilities || []).join(", ");
-      if (index === 6) cell.className = "state-" + bot.state;
-      if (index === cells.length - 1) cell.className = "muted";
+      if (index === 0) cell.title = bot.bot_id;
+      if (index === 5) cell.className = "state state-" + bot.state;
       row.append(cell);
     }
     botsBody.append(row);
@@ -969,7 +1039,7 @@ function renderAdmin() {
 
     const statusCell = document.createElement("td");
     const chip = document.createElement("span");
-    chip.className = "chip status-chip status-" + status;
+    chip.className = "status-" + status;
     let statusLabel = status;
     if (status === "active" && user.invite_pending) statusLabel = "active · invite sent";
     if (user.reset_pending) statusLabel += " · reset sent";
@@ -979,6 +1049,7 @@ function renderAdmin() {
     const presetCell = document.createElement("td");
     const preset = document.createElement("select");
     fillPresetSelect(preset, data.presets, user.quota_preset);
+    for (const option of preset.options) option.textContent = option.textContent.replace(/ \(.*/, "");
     presetCell.append(preset);
 
     const limitsCell = document.createElement("td");
@@ -1020,8 +1091,8 @@ function renderAdmin() {
     adminCell.append(adminBox);
 
     const usageCell = document.createElement("td");
-    usageCell.className = "small";
-    usageCell.textContent = `${user.accounts} accounts · ${user.running_bots} bots · ${user.smart_bots} Smart`;
+    usageCell.className = "nowrap";
+    usageCell.textContent = `${user.accounts} / ${user.running_bots} / ${user.smart_bots}`;
 
     const actions = document.createElement("td");
     const actionBox = document.createElement("div");
@@ -1180,24 +1251,38 @@ function connectEvents() {
   const source = new EventSource("/api/events");
   state.source = source;
 
-  source.addEventListener("snapshot", () => loadBots().catch(() => {}));
+  source.addEventListener("snapshot", () => {
+    loadBots();
+    if (state.accountId) loadChat(state.accountId);
+  });
 
   source.addEventListener("bot", (event) => {
     let message = null;
     try { message = JSON.parse(event.data); } catch { return; }
-    const type = message.type || "";
     const data = message.data || {};
+    const bot = state.bots.find((item) => item.bot_id === message.bot_id);
 
-    if (type === "event.chat") {
-      appendChat(String(data.message || ""), data.sender || "", Boolean(data.system));
-      return;
-    }
-    if (type === "event.accounts") {
+    if (message.type === "event.chat") {
+      const accountId = data.account_id || (bot && bot.account_id);
+      if (accountId) {
+        addChat(accountId, {
+          id: data.id,
+          at: data.at || Date.now() / 1000,
+          sender: String(data.sender || ""),
+          message: String(data.message || ""),
+          system: Boolean(data.system),
+        });
+      }
+    } else if (message.type === "event.accounts") {
       loadMe().catch(() => {});
-      return;
-    }
-    if (type === "event.status" || type === "event.kicked") {
-      loadBots().catch(() => {});
+    } else if (message.type === "event.status" && bot && data.state === bot.state) {
+      // Plain health/position update: no need to ask the server again.
+      for (const key of ["name", "health", "pos", "following", "error"]) {
+        if (key in data) bot[key] = data[key];
+      }
+      route();
+    } else if (message.type === "event.status" || message.type === "event.kicked") {
+      loadBots();
     }
   });
 }
@@ -1205,145 +1290,141 @@ function connectEvents() {
 /* ---------- health / boot ---------- */
 
 async function loadHealth() {
+  const status = $("top-status");
   try {
     const health = await api("/health");
     state.health = health;
     const connected = health.bot_server.connected;
-    const label = health.demo_mode
-      ? "demo (simulated)"
-      : connected
-        ? `online · ${health.bot_server.bots} bots`
-        : "offline";
-    text("top-status", `BotServer: ${label}`);
-    $("top-status").className = "top-status " + (connected ? "ok" : "bad");
+    status.textContent = health.demo_mode ? "Demo mode" : connected ? "" : "Bot server offline";
+    status.classList.toggle("bad", !connected);
     applyHealthUi();
-    if (state.me) renderAccounts();
+    renderVersions();
+    if (state.me) renderAddPanel();
   } catch {
-    text("top-status", "BotServer: unknown");
-    $("top-status").className = "top-status bad";
+    status.textContent = "Panel not reachable";
+    status.classList.add("bad");
   }
 }
 
-async function boot() {
-  try { await loadHealth(); } catch { /* shown in the top bar */ }
-  const params = new URLSearchParams(location.search);
-  const invite = params.get("invite");
-  const reset = params.get("reset");
-  state.inviteToken = invite || reset || null;
-  state.invitePurpose = reset && !invite ? "reset" : "invite";
-  state.msFlowId = params.get("ms_flow");
-  state.msAuthError = params.get("ms_auth_error");
-  applyHealthUi();
-
-  // Auth tabs, including the inline "Create one" link and the hero button.
-  document.querySelectorAll("[data-auth-tab]").forEach((button) => {
-    button.onclick = (event) => {
-      event.preventDefault();
-      switchAuthTab(button.dataset.authTab);
-      if (!button.closest(".tabbar")) {
-        $("auth-card").scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    };
-  });
-
-  $("setup-form").onsubmit = async (event) => {
+function onSubmit(id, handler) {
+  $(id).onsubmit = async (event) => {
     event.preventDefault();
     clearBanner();
-    const min = (state.health && state.health.password_min_length) || 10;
-    if ($("setup-password").value.length < min) {
-      banner(`The password must be at least ${min} characters.`);
-      return;
-    }
     const button = event.target.querySelector("button[type=submit]");
     button.disabled = true;
     try {
-      await api("/auth/setup", {
-        method: "POST",
-        body: JSON.stringify({
-          email: $("setup-email").value,
-          password: $("setup-password").value,
-          display_name: $("setup-name").value || null,
-          setup_token: $("setup-token").value,
-        }),
-      });
-      $("setup-form").reset();
-      banner("Admin account created.", "ok", true);
-      await loadHealth().catch(() => {});
-      await enterApp();
+      await handler();
     } catch (error) {
       banner(error.message);
     } finally {
       button.disabled = false;
     }
   };
+}
 
+function post(path, payload) {
+  return api(path, { method: "POST", body: JSON.stringify(payload) });
+}
+
+function bindForms() {
+  $("to-register").onclick = () => showForm("register");
+  $("to-login").onclick = () => showForm("login");
+
+  onSubmit("setup-form", async () => {
+    await post("/auth/setup", {
+      email: $("setup-email").value,
+      password: $("setup-password").value,
+      display_name: $("setup-name").value || null,
+      setup_token: $("setup-token").value,
+    });
+    $("setup-form").reset();
+    await loadHealth();
+    await enterApp();
+  });
+  onSubmit("login-form", async () => {
+    await post("/auth/login", {
+      email: $("login-email").value,
+      password: $("login-password").value,
+    });
+    $("login-form").reset();
+    await enterApp();
+  });
+  onSubmit("register-form", async () => {
+    await post("/auth/register", {
+      email: $("register-email").value,
+      password: $("register-password").value,
+      display_name: $("register-name").value || null,
+    });
+    $("register-form").reset();
+    await enterApp();
+  });
+  onSubmit("demo-login-form", async () => {
+    await post("/auth/demo", {
+      username: $("demo-username").value,
+      preset: $("demo-preset").value,
+      is_admin: $("demo-admin").checked,
+    });
+    await enterApp();
+  });
   $("token-form").onsubmit = submitTokenForm;
   $("token-back").onclick = () => {
     state.inviteToken = null;
     history.replaceState(null, "", "/");
+    clearBanner();
+    showForm("login");
     showAuth();
-    switchAuthTab("login");
   };
-
-  $("login-form").onsubmit = async (event) => {
-    event.preventDefault();
-    clearBanner();
-    try {
-      await api("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          email: $("login-email").value,
-          password: $("login-password").value,
-        }),
-      });
-      await enterApp();
-    } catch (error) {
-      banner(error.message);
-    }
-  };
-
-  $("register-form").onsubmit = async (event) => {
-    event.preventDefault();
-    clearBanner();
-    try {
-      await api("/auth/register", {
-        method: "POST",
-        body: JSON.stringify({
-          email: $("register-email").value,
-          password: $("register-password").value,
-          display_name: $("register-name").value || null,
-        }),
-      });
-      await enterApp();
-    } catch (error) {
-      banner(error.message);
-    }
-  };
-
-  $("demo-login-form").onsubmit = async (event) => {
-    event.preventDefault();
-    clearBanner();
-    try {
-      await api("/auth/demo", {
-        method: "POST",
-        body: JSON.stringify({
-          username: $("demo-username").value,
-          preset: $("demo-preset").value,
-          is_admin: $("demo-admin").checked,
-        }),
-      });
-      await enterApp();
-    } catch (error) {
-      banner(error.message);
-    }
-  };
-
   $("microsoft-login-button").onclick = () => startMicrosoftFlow("login");
 
-  document.querySelectorAll("#app-tabs button").forEach((button) => {
-    button.onclick = () => switchPanel(button.dataset.panel);
+  $("add-account").onclick = () => startMicrosoftFlow("link");
+  onSubmit("demo-account-form", async () => {
+    const account = await post("/accounts/demo", { name: $("demo-account-name").value });
+    await loadMe();
+    location.hash = `#/account/${account.id}`;
   });
-  $("admin-shortcut").onclick = () => switchPanel("admin");
+
+  $("bot-form").onsubmit = startBot;
+  for (const id of ["start-host", "start-port", "start-low-health", "start-version", "start-kind"]) {
+    $(id).addEventListener("input", updateFormState);
+  }
+  $("start-version").addEventListener("change", updateVersionNote);
+  $("stop-button").onclick = stopBot;
+  $("remove-account").onclick = removeAccount;
+  $("chat-form").onsubmit = sendChat;
+  $("follow-form").onsubmit = (event) => {
+    event.preventDefault();
+    sendCommand({ action: "follow", player: $("follow-player").value.trim() });
+  };
+  $("goto-form").onsubmit = (event) => {
+    event.preventDefault();
+    sendCommand({
+      action: "goto",
+      x: Number($("goto-x").value),
+      y: Number($("goto-y").value),
+      z: Number($("goto-z").value),
+    });
+  };
+  $("cancel-button").onclick = () => sendCommand({ action: "cancel" });
+
+  onSubmit("password-form", async () => {
+    const next = $("password-new").value;
+    if (next !== $("password-confirm").value) throw new Error("The two new passwords do not match.");
+    await post("/auth/password", {
+      current_password: $("password-current").value,
+      new_password: next,
+    });
+    $("password-form").reset();
+    banner("Password changed. Other devices are signed out.", "ok", true);
+  });
+
+  $("logout-button").onclick = async () => {
+    try { await api("/auth/logout", { method: "POST" }); } catch { /* ignore */ }
+    stopEvents();
+    location.href = "/";
+  };
+
+  $("flow-cancel").onclick = () => closeFlow(true);
+
   $("admin-refresh").onclick = () => loadAdmin().catch((error) => banner(error.message));
   $("admin-copy-link").onclick = async () => {
     const input = $("admin-link-input");
@@ -1384,7 +1465,7 @@ async function boot() {
     try {
       const result = await api("/admin/users", { method: "POST", body: JSON.stringify(payload) });
       showAdminLink(result.purpose, result.url, result.expires_at, result.user.display_name);
-      banner(`${result.user.display_name} created. Copy the invite link now.`, "ok");
+      banner(`${result.user.display_name} created. The invite link is below the form.`, "ok", true);
       $("admin-create-email").value = "";
       $("admin-create-name").value = "";
       $("admin-create-accounts").value = "";
@@ -1398,112 +1479,27 @@ async function boot() {
       button.disabled = false;
     }
   };
+}
 
-  $("add-account").onclick = () => startMicrosoftFlow("link");
-
-  $("demo-account-form").onsubmit = async (event) => {
-    event.preventDefault();
-    try {
-      await api("/accounts/demo", {
-        method: "POST",
-        body: JSON.stringify({ name: $("demo-account-name").value }),
-      });
-      banner("Simulated account created.", "ok", true);
-      await loadMe();
-    } catch (error) {
-      banner(error.message);
-    }
-  };
-
-  $("start-kind").onchange = updateStartNote;
-  $("start-bot-form").onsubmit = async (event) => {
-    event.preventDefault();
+async function boot() {
+  bindForms();
+  window.addEventListener("hashchange", () => {
     clearBanner();
-    if (!state.me) return;
-    const plan = state.me.plan;
-    const kind = $("start-kind").value;
-    if (kind === "SMART") {
-      if (plan.max_smart_bots <= 0) {
-        banner("Your plan does not include Smart bots. An admin can raise your Smart bot limit.");
-        return;
-      }
-      if ((state.me.usage.smart_bots || 0) >= plan.max_smart_bots) {
-        banner(`All ${plan.max_smart_bots} Smart bot slots are in use. Stop one or start a Connection bot.`);
-        return;
-      }
-    }
-    if (state.me.usage.bots >= plan.max_bots) {
-      banner(`Your plan allows at most ${plan.max_bots} bots at the same time.`);
-      return;
-    }
-    try {
-      const bot = await api("/bots", {
-        method: "POST",
-        body: JSON.stringify({
-          account_id: $("start-account").value,
-          host: $("start-host").value.trim(),
-          port: Number($("start-port").value),
-          kind,
-          low_health_disconnect: Number($("start-low-health").value) || 0,
-        }),
-      });
-      banner(`Bot ${bot.bot_id} started.`, "ok", true);
-      await Promise.all([loadBots(), loadMe()]);
-    } catch (error) {
-      banner(error.message);
-    }
-  };
-
-  $("command-action").onchange = syncCommandFields;
-  $("command-form").onsubmit = sendCommand;
-  $("clear-chat").onclick = () => $("chat-log").replaceChildren();
-
-  $("password-form").onsubmit = async (event) => {
-    event.preventDefault();
-    clearBanner();
-    const current = $("password-current").value;
-    const next = $("password-new").value;
-    if (next !== $("password-confirm").value) {
-      banner("The two new passwords do not match.");
-      return;
-    }
-    const min = (state.health && state.health.password_min_length) || 10;
-    if (next.length < min) {
-      banner(`The new password must be at least ${min} characters.`);
-      return;
-    }
-    const button = event.target.querySelector("button[type=submit]");
-    button.disabled = true;
-    try {
-      await api("/auth/password", {
-        method: "POST",
-        body: JSON.stringify({ current_password: current, new_password: next }),
-      });
-      $("password-form").reset();
-      banner("Password changed. Other devices are signed out.", "ok", true);
-    } catch (error) {
-      banner(error.message);
-    } finally {
-      button.disabled = false;
-    }
-  };
-
-  $("logout-button").onclick = async () => {
-    try { await api("/auth/logout", { method: "POST" }); } catch { /* ignore */ }
-    stopEvents();
-    location.href = "/";
-  };
-
-  $("flow-cancel").onclick = () => closeFlow(true);
-  $("modal-close").onclick = () => closeFlow(true);
-  $("modal").addEventListener("click", (event) => {
-    if (event.target === $("modal")) closeFlow(true);
+    route();
   });
+  await loadHealth();
+  const params = new URLSearchParams(location.search);
+  const invite = params.get("invite");
+  const reset = params.get("reset");
+  state.inviteToken = invite || reset || null;
+  state.invitePurpose = reset && !invite ? "reset" : "invite";
+  state.msFlowId = params.get("ms_flow");
+  state.msAuthError = params.get("ms_auth_error");
 
   setInterval(async () => {
-    if (document.hidden || !state.me) return;
-    await Promise.allSettled([loadBots(), loadHealth()]);
-  }, 4000);
+    if (document.hidden) return;
+    await Promise.allSettled([loadHealth(), state.me ? loadBots() : null]);
+  }, 5000);
 
   if (state.inviteToken) {
     showAuth();
@@ -1519,8 +1515,8 @@ async function boot() {
   try {
     await enterApp();
   } catch (error) {
-    if (error.status === 401) showAuth();
-    else banner(error.message);
+    showAuth();
+    if (error.status !== 401) banner(error.message);
   }
 }
 
@@ -1579,15 +1575,18 @@ async function handleMicrosoftReturn() {
 }
 
 async function enterApp() {
-  state.me = await api("/me");
-  state.panel = "bots";
-  $("chat-log").replaceChildren();
-  showApp();
-  renderHeader();
-  renderAccounts();
-  applyPlanToForm();
-  await Promise.all([loadBots(), loadHealth()]);
-  renderCommandOptions();
+  const me = await api("/me");
+  const bots = await api("/bots");
+  state.me = me;
+  state.accounts = me.accounts || [];
+  state.bots = bots;
+  state.view = null;
+  state.formFor = null;
+  hide("auth-view");
+  show("app-view");
+  renderUser();
+  renderAddPanel();
+  route();
   connectEvents();
 }
 

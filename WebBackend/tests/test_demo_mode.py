@@ -156,6 +156,40 @@ def test_demo_account_and_bot_lifecycle(demo_client):
     assert demo_client.get("/api/bots").json() == []
 
 
+def test_chat_history_and_last_run_belong_to_the_account(demo_client):
+    demo_login(demo_client, "alice")
+    account = create_account(demo_client, "AliceDemo")
+    assert demo_client.get("/api/me").json()["accounts"][0]["last_run"] is None
+    chat_url = f"/api/accounts/{account['id']}/chat"
+    assert demo_client.get(chat_url).json() == []
+
+    for message in ("first run", "second run"):
+        bot = start_bot(demo_client, account["id"])
+        demo_client.post(
+            f"/api/bots/{bot['bot_id']}/commands",
+            json={"action": "say", "message": message},
+            headers=ORIGIN,
+        )
+        demo_client.delete(f"/api/bots/{bot['bot_id']}", headers=ORIGIN)
+
+    # The history survives a restart of the bot, in order.
+    lines = demo_client.get(chat_url).json()
+    assert [line["message"] for line in lines] == ["first run", "second run"]
+    assert lines[0]["id"] < lines[1]["id"]
+
+    last_run = demo_client.get("/api/me").json()["accounts"][0]["last_run"]
+    assert last_run["host"] == "demo.example.com"
+    assert last_run["kind"] == "SMART"
+    assert last_run["stopped_at"] is not None
+
+    demo_login(demo_client, "bob")
+    assert demo_client.get(chat_url).status_code == 404
+
+    demo_login(demo_client, "alice")
+    demo_client.delete(f"/api/accounts/{account['id']}", headers=ORIGIN)
+    assert demo_client.get(chat_url).status_code == 404
+
+
 def test_demo_connection_bot_rejects_commands_with_legacy_alias(demo_client):
     demo_login(demo_client)
     account = create_account(demo_client, "ConnectionDemo")

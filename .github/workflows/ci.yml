@@ -68,6 +68,55 @@ jobs:
       - name: Check the binary exists
         run: test -x BotServer/build/bin/BotServer
 
+  # One worker image per Minecraft version, each checked against a vanilla
+  # server. The live test only runs when the repository owner has accepted
+  # https://aka.ms/MinecraftEULA by setting the repository variable
+  # ACCEPT_MINECRAFT_EULA to "true"; without it the images are only built.
+  workers:
+    name: Worker (Minecraft ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        version:
+          - "1.12.2"
+          - "1.16.5"
+          - "1.18.2"
+          - "1.19.4"
+          - "1.20.1"
+          - "1.20.4"
+          - "1.21.1"
+          - "1.21.4"
+          - "1.21.8"
+          - "26.2"
+          - "26.3"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch pinned Botcraft and apply the local patch
+        run: sh scripts/fetch-botcraft.sh
+      - name: Build the worker image
+        run: sh deploy/build-workers.sh "${{ matrix.version }}"
+      - name: Set up Python
+        if: vars.ACCEPT_MINECRAFT_EULA == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Live test against a vanilla server
+        if: vars.ACCEPT_MINECRAFT_EULA == 'true'
+        run: |
+          python -m pip install -r WebBackend/requirements.lock
+          mkdir -p "workers/${{ matrix.version }}"
+          container=$(docker create "afkeeper-worker:${{ matrix.version }}")
+          docker cp "$container:/app/." "workers/${{ matrix.version }}/"
+          docker rm "$container"
+          python BotServer/tools/live_test.py "${{ matrix.version }}" --accept-eula
+      - name: Show the logs of a failed live test
+        if: failure()
+        run: tail -n 100 workers/.runs/*/*.log || true
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest

@@ -304,7 +304,7 @@ async def complete_link(
             ).fetchone()["count"]
         )
         if count >= max_accounts:
-            raise Conflict(f"your plan allows at most {max_accounts} linked accounts")
+            raise Conflict(f"you can have at most {max_accounts} linked accounts")
 
         account_id = "acc_" + secrets.token_hex(12)
         _insert_account(

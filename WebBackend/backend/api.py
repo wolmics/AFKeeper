@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import accounts, audit, plans, user_tokens, users
+from . import accounts, audit, plans, user_tokens, users, versions
 from .auth_service import (
     MS_BINDER_COOKIE,
     MS_BINDER_PATH,
@@ -195,6 +195,17 @@ class AccountOut(BaseModel):
     created_at: int
     last_used_at: int | None
     mc_token_expires_at: int
+    # Settings of the newest bot of this account; only filled in by /me.
+    last_run: dict[str, Any] | None = None
+
+
+class ChatLineOut(BaseModel):
+    id: int
+    at: int
+    account_id: str
+    sender: str
+    message: str
+    system: bool
 
 
 class UsageOut(BaseModel):
@@ -223,6 +234,8 @@ class BotStartIn(BaseModel):
     # CONNECTION or SMART; AFK and ACTIVE are accepted as legacy aliases.
     kind: str = Field(default="CONNECTION", min_length=1, max_length=20)
     low_health_disconnect: float = Field(default=0.0, ge=0.0, le=20.0)
+    # Exact Minecraft version; omitted means the server's default.
+    mc_version: str | None = Field(default=None, max_length=20)
 
 
 class CommandIn(BaseModel):
@@ -318,7 +331,9 @@ def _clear_cookie(response: Response, name: str, config: Config, path: str = "/"
     response.delete_cookie(name, path=path, secure=config.cookie_secure, httponly=True)
 
 
-def _account_out(account: accounts.Account) -> AccountOut:
+def _account_out(
+    account: accounts.Account, last_run: dict[str, Any] | None = None
+) -> AccountOut:
     return AccountOut(
         id=account.id,
         mc_uuid=account.mc_uuid,
@@ -328,6 +343,7 @@ def _account_out(account: accounts.Account) -> AccountOut:
         created_at=account.created_at,
         last_used_at=account.last_used_at,
         mc_token_expires_at=account.mc_token_expires_at,
+        last_run=last_run,
     )
 
 
@@ -339,6 +355,7 @@ def _me_out(service: BotService, user: users.User) -> MeOut:
     rows = accounts.list_accounts(service.db, user.id)
     plan = plans.plan_for(user)
     bots = service.user_bots(user.id)
+    last_runs = service.last_runs(user.id)
     return MeOut(
         id=user.id,
         email=user.email,
@@ -353,7 +370,7 @@ def _me_out(service: BotService, user: users.User) -> MeOut:
             bots=len(bots),
             smart_bots=sum(1 for bot in bots if bot["kind"] == plans.KIND_SMART),
         ),
-        accounts=[_account_out(account) for account in rows],
+        accounts=[_account_out(account, last_runs.get(account.id)) for account in rows],
     )
 
 
@@ -393,6 +410,10 @@ async def health(
             "bots": len(client.snapshot) if connected and client else 0,
             "mc_version": (getattr(client, "mc_version", "") or None)
             if connected and client else None,
+            "mc_versions": service.server_mc_versions() if connected else [],
+            "version_support": versions.describe(
+                service.server_mc_versions() if connected else []
+            ),
             "capabilities": capabilities,
             "features": sorted(getattr(client, "features", set())) if client else [],
         },
@@ -555,7 +576,9 @@ async def auth_start(
         response.set_cookie(
             MS_BINDER_COOKIE,
             binder,
-            max_age=config.ms_flow_ttl_s,
+            # Device codes outlive MS_FLOW_TTL_S; the cookie must last as long
+            # as the flow or polling fails halfway through.
+            max_age=max(config.ms_flow_ttl_s, int(flow["expires_in"])),
             httponly=True,
             secure=config.cookie_secure,
             samesite="lax",
@@ -796,7 +819,19 @@ async def remove_account(
     service: BotService = Depends(get_service),
 ) -> Response:
     accounts.delete_account(service.db, user.id, account_id)
+    service.forget_chat(account_id)
     return Response(status_code=204)
+
+
+@router.get("/accounts/{account_id}/chat", response_model=list[ChatLineOut])
+async def account_chat(
+    account_id: str,
+    user: users.User = Depends(current_user),
+    service: BotService = Depends(get_service),
+) -> list[ChatLineOut]:
+    """Recent chat seen by this account's bots, oldest first. Not persisted."""
+    accounts.get_account(service.db, account_id, user.id)
+    return [ChatLineOut(**line) for line in service.chat_history(account_id)]
 
 
 class DemoAccountIn(BaseModel):
@@ -816,7 +851,7 @@ async def create_demo_account(
 
     plan = plans.plan_for(user)
     if accounts.count_accounts(service.db, user.id) >= plan.max_accounts:
-        raise Conflict(f"your plan allows at most {plan.max_accounts} linked accounts")
+        raise Conflict(f"you can have at most {plan.max_accounts} linked accounts")
 
     name = (payload.name or "").strip() or "Demo" + secrets.token_hex(2)
     if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", name):
@@ -875,6 +910,7 @@ async def start_bot(
             payload.port,
             payload.kind,
             payload.low_health_disconnect,
+            payload.mc_version,
         )
     )
 

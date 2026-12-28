@@ -26,6 +26,7 @@ __pycache__/
 
 # Build output
 BotServer/build/
+/workers/
 FollowBot/build/
 **/obj/
 

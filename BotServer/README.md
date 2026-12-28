@@ -39,6 +39,29 @@ cmake --build BotServer/build --config Release --target BotServer
 The executable ends up in `BotServer/build/bin/Release/` together with
 `botcraft.dll` and `protocolCraft.dll`.
 
+One binary speaks one Minecraft version. Packet differences between versions
+(chat, position, disconnect reason) are in `src/VersionAdapter.hpp`. The sources
+compile for 1.12.2 to 26.3; `../WebBackend/backend/version_evidence.json` lists
+the versions that passed a live test. `src/ChatText.hpp` turns text components
+into plain text, including the translated ones Botcraft leaves empty.
+
+`sh scripts/build-worker.sh 1.21.4 26.2` builds one or more versions into
+`workers/<version>/`, ready for WebBackend's `WORKER_MODE=process`.
+
+## Live test
+
+```bash
+python BotServer/tools/live_test.py 1.21.4 --accept-eula --record
+```
+
+This runs `workers/1.21.4/` against Mojang's own 1.21.4 server on loopback and
+checks joining, health and position, server and player chat, `goto`, `follow`,
+`cancel`, respawn, kick and reconnect, stop and the low-health stop for the
+bot kinds they apply to. It needs Java and downloads the server jar once.
+`--accept-eula` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA).
+`--record` updates the evidence the website labels are based on; a failed run
+removes the entry. Logs and test worlds stay in `workers/.runs/`.
+
 ## Run
 
 Botcraft loads assets from a **relative** `./Assets/<version>` path, so start
@@ -50,7 +73,10 @@ cd Botcraft/bin
 ```
 
 Options: `--bind` (default `127.0.0.1`), `--port` (default `8765`), `--token`
-(optional; checked as `?token=` or the `X-Auth-Token` header),
+(optional; checked as `?token=` or the `X-Auth-Token` header; the
+`BOTSERVER_TOKEN` environment variable sets it without showing it in the process
+list), `--exit-with-stdin` (stop when standard input closes, used by WebBackend
+for local workers),
 `--reconnect-delay` (default 15 s), `--tls-cert` / `--tls-key` (serve wss://),
 `--tls-client-ca` (require client certificates issued by that CA).
 
@@ -135,7 +161,8 @@ its low-health threshold ends in `stopped` with the reason in `error`.
 
 - `follow` follows a player by name; `unfollow` stops following.
 - `goto` walks to the block position `x`, `y`, `z`.
-- `say` sends a chat message.
+- `say` sends a chat message. A message that starts with `/` runs as a server
+  command.
 - `cancel` stops the current `goto` or `follow` within about one game tick and
   drops commands that were waiting. Commands sent after `cancel` still run.
 

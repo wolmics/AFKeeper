@@ -316,8 +316,8 @@ def main():
     parser.add_argument("--url", default="ws://127.0.0.1:8765", help="BotServer WebSocket URL")
     parser.add_argument("--manager-token", default=os.environ.get("BOTSERVER_TOKEN", ""),
                         help="server --token value, if one was set")
-    parser.add_argument("--host", default="mc.example.com")
-    parser.add_argument("--port", type=int, default=25567)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=25565)
     parser.add_argument("--bot-id", default="", help="bot_id on the server (default: afk-<player>)")
     parser.add_argument("--seconds", type=int, default=60,
                         help="stay connected this long after joining, 0 = until Ctrl+C")

@@ -161,9 +161,10 @@ Microsoft, Xbox Live and Minecraft; `backend/accounts.py` stores tokens.
 Set `MS_CLIENT_ID` to an app ID approved for your deployment (plus
 `MS_CLIENT_SECRET` only for a confidential client, `MS_TENANT` if needed, and
 `MS_REDIRECT_URI` when it differs from
-`PUBLIC_URL/api/auth/microsoft/callback`). `MICROSOFT_SIGNIN=true` shows the
-optional "Sign in with Microsoft" button; account linking uses the same app
-even when the button is hidden.
+`PUBLIC_URL/api/auth/microsoft/callback`). `MICROSOFT_SIGNIN=true` allows
+"Sign in with Microsoft" on the login page; without it the server refuses
+Microsoft logins, while account linking still uses the same app. Microsoft login
+creates a website user without an invite.
 
 1. `POST /api/auth/microsoft/start` with `{"mode":"login"}` or
    `{"mode":"link"}` creates a one-time flow and returns `flow_id`,
@@ -248,12 +249,13 @@ must come from an allowed origin. API responses send `Cache-Control: no-store`.
 | GET | `/auth/microsoft/{flow_id}` | poll flow status (`pending`\|`complete`\|`error`); legacy device flow may complete here |
 | DELETE | `/auth/microsoft/{flow_id}` | cancel a pending sign-in |
 | POST | `/auth/demo` | demo only: `{username,preset?,is_admin?}` local sign-in |
-| GET | `/me` | user, plan/limits, usage (accounts, bots, smart_bots), accounts |
+| GET | `/me` | user, limits (`plan`), usage (accounts, bots, smart_bots), accounts with the settings of their newest bot (`last_run`) |
 | GET | `/accounts` | linked accounts |
 | POST | `/accounts/demo` | demo only: simulated account |
 | DELETE | `/accounts/{id}` | unlink (refused while a bot uses it) |
+| GET | `/accounts/{id}/chat` | last 300 chat lines of this account, kept in memory only |
 | GET | `/bots` | running bots with live state |
-| POST | `/bots` | `{account_id,host,port,kind?,low_health_disconnect?}`; kind `CONNECTION` (default), `SMART` or legacy `AFK`/`ACTIVE` alias (quota checked) |
+| POST | `/bots` | `{account_id,host,port,kind?,low_health_disconnect?,mc_version?}`; kind `CONNECTION` (default), `SMART` or legacy `AFK`/`ACTIVE` alias (quota checked) |
 | GET | `/bots/{id}` | one bot (includes `mc_version` and `capabilities`) |
 | DELETE | `/bots/{id}` | stop a bot |
 | POST | `/bots/{id}/commands` | follow/unfollow/goto/say/cancel (needs a Smart slot and a SMART bot) |
@@ -355,6 +357,42 @@ Without `--tls-client-ca`, leave the client cert variables empty. The backend
 refuses `ws://` to non-loopback hosts unless
 `BOTSERVER_ALLOW_INSECURE_REMOTE=true` is set.
 
+## Version workers
+
+A BotServer speaks one Minecraft version. With `WORKER_MODE` set, the backend
+runs a pool of them (`backend/workers.py`) instead of connecting to the one at
+`BOTSERVER_URL`:
+
+- `POST /api/bots` takes an optional `mc_version`; without it the bot uses
+  `DEFAULT_MC_VERSION`, or the newest installed version. `/api/health` lists the
+  choices in `bot_server.mc_versions` and the label of every version in
+  `bot_server.version_support` (`tested`, `untested` or `unsupported`, see
+  `backend/versions.py`). The website's version picker uses both.
+- The first bot for a version starts its worker. A worker without bots stops
+  after `WORKER_IDLE_S`. `WORKER_MAX` limits how many run at once.
+- A crash affects only the bots on that worker. With `AUTO_RESTORE_BOTS=true`
+  they are restarted on the same version; after three crashes in ten minutes
+  they stay stopped. Without it they are marked stopped.
+- `WORKER_ISOLATE_SMART=true` gives each Smart bot its own worker.
+- Each worker gets its own manager token, derived from `BOTSERVER_TOKEN`, and a
+  short-lived Minecraft token per bot start. Refresh tokens stay here.
+- The admin overview lists the workers in `bot_server.workers`.
+
+`WORKER_MODE=process` runs local programs on loopback. Set `WORKER_DIR` to the
+`workers` folder that `scripts/build-worker.sh` creates. Each version has a
+folder with a BotServer built for it and its assets:
+
+```text
+workers/26.2/bin/BotServer(.exe)      plus botcraft and protocolCraft libraries
+workers/26.2/Assets/26.2/...          from the Botcraft build
+```
+
+These workers stop when the backend stops. `WORKER_MODE=agent` runs containers
+through `backend/worker_agent.py`; see [`../deploy/README.md`](../deploy/README.md).
+
+To test the pool against real workers, set `WORKER_TEST_DIR` to such a folder
+and run `python -m pytest tests/test_workers.py -k real`.
+
 ## Public HTTPS
 
 Either terminate TLS in uvicorn:
@@ -419,8 +457,7 @@ the old Azure OAuth state table (`oauth_states`) and add the `ms_flows` table.
 - One backend process only: rate limiting and per-account locks are in memory.
   A second instance needs a shared store and a single BotServer client.
 - BotServer holds no refresh tokens and no Botcraft cache. WebBackend is the
-  only token store; step 6 workers should keep it that way and receive tokens
-  per bot start.
+  only token store; workers receive a short-lived token per bot start.
 - SQLite is deliberate for the first version; the queries are plain SQL and move
   to Postgres by replacing `backend/db.py`.
 - BotServer treats every manager as equal; the backend is the only intended

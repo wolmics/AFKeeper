@@ -26,13 +26,14 @@ def format_pos(position):
 
 def print_bot(bot):
     print(
-        "- {id:<12} {kind:<6} {state:<12} health={health:<4} pos={pos:<22} name={name}".format(
-            id=bot.get("bot_id", "?"),
-            kind=bot.get("kind", "?"),
-            state=bot.get("state", "?"),
-            health=bot.get("health", "-"),
+        "- {id:<12} {kind:<10} {state:<12} health={health:<4} pos={pos:<22} name={name}".format(
+            id=bot.get("bot_id") or "?",
+            kind=bot.get("kind") or "?",
+            state=bot.get("state") or "?",
+            # Null until the bot has joined.
+            health="-" if bot.get("health") is None else bot["health"],
             pos=format_pos(bot.get("pos")),
-            name=bot.get("name", ""),
+            name=bot.get("name") or "",
         )
     )
 

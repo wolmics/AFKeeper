@@ -171,6 +171,10 @@ class AuthService:
             raise ServiceError(
                 "Microsoft sign-in is disabled on this server; sign in with email and password"
             )
+        if mode == "login" and not self.config.microsoft_signin:
+            # Hiding the button is not enough: a login creates a website user,
+            # so an open endpoint would bypass invite-only accounts.
+            raise Forbidden("website sign-in with Microsoft is disabled on this server")
         if mode == "link":
             if user is None:
                 raise Unauthorized("sign-in required to link another account")
@@ -178,7 +182,7 @@ class AuthService:
                 raise Forbidden("this account is disabled; contact an admin")
             plan = plans.plan_for(user)
             if accounts.count_accounts(self.db, user.id) >= plan.max_accounts:
-                raise Conflict(f"your plan allows at most {plan.max_accounts} linked accounts")
+                raise Conflict(f"you can have at most {plan.max_accounts} linked accounts")
 
         flow_id = "msf_" + new_token(24)
         binder = new_token(32)

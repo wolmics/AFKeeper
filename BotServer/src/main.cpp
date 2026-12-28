@@ -43,6 +43,7 @@ namespace
         std::string tls_key;
         std::string tls_client_ca;
         int reconnect_delay_s = 15;
+        bool exit_with_stdin = false;
         bool help = false;
     };
 
@@ -53,11 +54,14 @@ namespace
             << "Options:\n"
             << "\t--bind <address>\tAddress to listen on (default 127.0.0.1)\n"
             << "\t--port <port>\t\tWebSocket port (default 8765)\n"
-            << "\t--token <token>\t\tShared token required on connect (default: none)\n"
+            << "\t--token <token>\t\tShared token required on connect\n"
+            << "\t\t\t\t(default: BOTSERVER_TOKEN from the environment)\n"
             << "\t--tls-cert <pem>\t\tServe wss:// with this certificate chain\n"
             << "\t--tls-key <pem>\t\tPrivate key for --tls-cert\n"
             << "\t--tls-client-ca <pem>\tRequire client certificates from this CA (mutual TLS)\n"
             << "\t--reconnect-delay <s>\tDefault reconnect delay for bots (default 15)\n"
+            << "\t--exit-with-stdin\tStop all bots and exit when stdin closes, so a worker\n"
+            << "\t\t\t\tnever outlives the manager that started it\n"
             << "\t-h, --help\t\tShow this help\n";
     }
 
@@ -108,6 +112,10 @@ namespace
             {
                 options.reconnect_delay_s = std::atoi(value(arg).c_str());
             }
+            else if (arg == "--exit-with-stdin")
+            {
+                options.exit_with_stdin = true;
+            }
             else
             {
                 std::cerr << "Unknown argument: " << arg << "\n";
@@ -122,6 +130,11 @@ namespace
 int main(int argc, char* argv[])
 {
     Options options;
+    // The environment keeps the token out of the process list.
+    if (const char* token = std::getenv("BOTSERVER_TOKEN"))
+    {
+        options.token = token;
+    }
     if (!ParseOptions(argc, argv, options))
     {
         ShowHelp(argv[0]);
@@ -184,6 +197,18 @@ int main(int argc, char* argv[])
             std::cout << "No token set: only start this on a trusted interface.\n";
         }
         std::cout << std::flush;
+
+        if (options.exit_with_stdin)
+        {
+            // Detached: the read cannot be interrupted when the process
+            // stops for another reason.
+            std::thread([]() {
+                while (std::cin.get() != std::char_traits<char>::eof())
+                {
+                }
+                g_stop = true;
+            }).detach();
+        }
 
         while (!g_stop)
         {

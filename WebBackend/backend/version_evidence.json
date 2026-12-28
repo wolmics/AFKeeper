@@ -1,0 +1,200 @@
+{
+  "1.12.2": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.16.5": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.18.2": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.19.4": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.20.1": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.20.4": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.21.1": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.21.4": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "1.21.8": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "26.2": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  },
+  "26.3": {
+    "date": "2026-12-28",
+    "platform": "Windows AMD64",
+    "botcraft": "3e54657a3ccd250657c887baa46a0e43cb0515bf",
+    "checks": [
+      "connection-join",
+      "smart-join",
+      "read-server-chat",
+      "player-chat",
+      "server-command",
+      "goto",
+      "follow-and-cancel",
+      "respawn",
+      "kick-and-reconnect",
+      "stop",
+      "low-health-disconnect"
+    ]
+  }
+}

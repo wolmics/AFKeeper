@@ -55,31 +55,29 @@ Leave it running and open the **exact** URL `http://127.0.0.1:8000/`
 and `ADMIN_EMAILS=admin@example.com`. Delete `data\test.db` before starting if
 you want a clean first run. Checklist:
 
-1. The toolbar says `BotServer: demo (simulated)`.
+1. After signing in, the top bar says **Demo mode**.
 2. **First admin:** on a fresh database the page shows **Create the first
    admin**. Enter `admin@example.com`, a 10+ character password and
    `test-setup-token`. You are signed in as admin with the Full preset
-   (20 accounts, 10 bots, 10 Smart) and the **Admin** tab appears.
+   (20 accounts, 10 bots, 10 Smart) and the **Admin** link appears.
 3. **Admin → Create user:** create `player@example.com` with the Starter preset
-   and empty limits. Copy the one-time invite link from the green box (or use
-   the Copy link button). Open it in a private window: the page shows the
-   **One-time link** card, asks for a password, and signs the user in. The user
-   sees `Starter`, `0/3` accounts, `0/3` bots and `0/0` Smart.
-4. As the Starter user, create a simulated account in **Accounts → Simulated
-   account name → Create simulated account** (no Microsoft sign-in is involved
-   in demo mode). Start a Connection client with “disconnect at health” 6 and
-   confirm the card shows `≤ 6 hp`. The client type list offers only Connection
-   and the note says the plan does not include Smart bots.
-5. In the private window, try to start a Smart bot from a plan that has none:
-   it is not offered. As the admin, edit the user in **Admin → Users**: change
+   and empty limits. Copy the one-time invite link below the form (or use the
+   Copy link button). Open it in a private window: the page asks for a password
+   and signs the user in. **Settings** shows `0 of 3` accounts, `0 of 3` bots
+   and `0 of 0` Smart bots.
+4. As the Starter user, use **Add account → Create simulated account** (no
+   Microsoft sign-in is involved in demo mode). The account's own panel opens.
+   Enter a server, leave **Low health** at 6 and press **Start**. The panel
+   shows `Online` and `Leaves at 6 health`. The chat input is off and says why.
+5. The Smart bot type is disabled for this user. As the admin, edit the user in **Admin → Users**: change
    the preset to Standard and press **Save**. The limits become 10 / 6 / 2.
-6. Back in the user window (wait for the 4 s refresh or use Refresh), create
-   more simulated accounts and start Smart bots. Two start; with two
-   running, the Smart option shows “Smart limit reached (2)” and the server
-   rejects a third with 409. Send `say "hello"` to a Smart bot: the Chat panel
-   shows the message. Send `cancel` (or press **Cancel action** on the bot
-   card): waiting commands are dropped and `following` clears. A Connection bot
-   rejects commands.
+6. Reload the user window, add more simulated accounts and start Smart bots.
+   Two start; with two running, the Smart type is disabled in the other panels
+   and the server rejects a third with 409. Type `hello` in a Smart bot's chat
+   input: only that account's chat shows it, also after a reload. **Follow** a
+   player, then press **Stop moving**: `(following)` clears. Change **Low
+   health** while the bot runs: **Save and reconnect** restarts the bot with
+   the new value and the chat stays.
 7. **Custom limits and errors:** as admin, set Max bots to 4 and Max Smart to 5
    and press Save: the server answers `max_smart_bots cannot be higher than
    max_bots`. Set them to 4 / 3 and Save: the user keeps the Standard preset
@@ -100,18 +98,16 @@ you want a clean first run. Checklist:
    password** to change your own password.
    Also select another preset in a user row: the limit boxes fill with that
    preset's numbers (3 / 3 / 0, 10 / 6 / 2 or 20 / 10 / 10).
-10. Confirm the admin tab does not reload on the 4 s timer: edit a limit field,
-    wait 5 seconds, the edit is still there. **Refresh** reloads the data.
-11. **Demo login:** log out and use the demo box at the bottom of the login
-    card: pick a preset and tick **Demo admin** to open the admin panel, or
-    pick Starter without admin to see the read-only chat notice and
-    Connection-only plans. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
-    so the Create account tab is visible; new accounts get Starter and are
-    never admin. With `REGISTRATION_ENABLED=false` the tab and hero button are
-    hidden and the login card says accounts are invite-only.
+10. Confirm the admin page does not reload on the 5 s timer: edit a limit field,
+    wait 6 seconds, the edit is still there. **Refresh** reloads the data.
+11. **Demo login:** log out and use **Demo sign-in** below the login
+    form: pick limits and tick **Admin** to open the admin page, or pick
+    Starter without admin to see the read-only chat note. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
+    so the **Create an account** link is visible; new accounts get Starter and
+    are never admin. With `REGISTRATION_ENABLED=false` the link is hidden.
 12. **Settings → Change password** (password accounts only): try a wrong
     current password (error banner), then the right one with a new 10+ char
-    password. Expect a success banner, cleared fields, and the browser still
+    password. Expect a success message, cleared fields, and the browser still
     signed in. Log out: the old password must fail and the new one must work.
     Demo and Microsoft accounts show a notice instead of the form.
 
@@ -181,7 +177,7 @@ python afk_login.py --manager-token test-botserver-token --seconds 120
 
 `afk_login.py` is an optional standalone helper: it signs in with the legacy
 Botcraft public app device-code flow from Python, then starts a CONNECTION bot
-with `{"token":"..."}` (defaults: mc.example.com:25567). The first Smart bot
+with `{"token":"..."}` (default server: 127.0.0.1:25565). The first Smart bot
 takes ~20 s to load assets; watch `event.status` reach `connected` with health
 20. The website does not use this script.
 
@@ -207,17 +203,17 @@ For browser PKCE instead, remove `MS_ALLOW_BOTCRAFT_CLIENT_ID`, set
 2. **Admin → Create user**: create a user, copy the invite link and open it in
    a private window. Set a password. The new user starts with the Starter
    preset (Connection only).
-3. **Accounts → Link a Minecraft account**. With the legacy fallback in
+3. **Add account → Sign in with Microsoft**. With the legacy fallback in
    `test.env`, open `https://www.microsoft.com/link` and enter the code shown.
    With an approved app, Microsoft sign-in opens in the browser and returns to
    the site. The account must own Minecraft.
-4. Wait for the account to appear as `Microsoft (legacy)` or
-   `Microsoft sign-in` / `Linked`.
-5. **Clients**: start a Connection client on `mc.example.com` port `25567`
-   with low-health disconnect enabled.
+4. The new account's panel opens when the sign-in is done.
+5. Enter your own server's address and port there, keep a low-health limit and
+   start a Connection bot.
 6. As admin, raise the user to Standard or Full (or set custom limits) in
-   **Admin → Users**, then reload the user window and start a Smart client and
-   use `say` / `goto` / `follow` / `cancel`.
+   **Admin → Users**, then reload the user window and start a Smart bot. Send
+   a message and a `/` command from its chat input and try **Follow**, **Go to**
+   and **Stop moving**.
 7. As admin, try **Reset password**, **Disable** (their bot stops) and
    **Enable**, and check the **Audit log**.
 
@@ -239,7 +235,7 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
 - **Invite or reset link invalid:** links work once and expire after
   `INVITE_TTL_HOURS` (24 by default). Create a new invite or reset link in the
   Admin tab. A new link invalidates the previous one.
-- **Account link button disabled:** the user reached `max_accounts`, or
+- **Sign in with Microsoft is disabled under Add account:** the user reached `max_accounts`, or
   Microsoft auth is not configured. Set `MS_CLIENT_ID` (approved app; browser
   PKCE) or `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` (private legacy device-code
   fallback). `test.env` sets the legacy flag.
@@ -262,6 +258,6 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
   same browser that started the sign-in. With the legacy device code, the
   backend polls Microsoft every ~6 s; leave the dialog open. Pending flows
   expire after `MS_FLOW_TTL_S` (600 s).
-- **An old Minecraft account says Needs re-link:** accounts linked through the
+- **An old Minecraft account says Sign-in expired:** accounts linked through the
   old BotServer/Botcraft cache can no longer be refreshed. Remove the account
   and link it again through Microsoft sign-in.

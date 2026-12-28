@@ -85,6 +85,25 @@ def rows(client: TestClient, sql: str, params: tuple = ()) -> list[dict]:
         connection.close()
 
 
+def test_disabled_microsoft_login_cannot_bypass_invites(
+    tmp_path, fake_microsoft, fake_botserver
+):
+    config = make_config(tmp_path, microsoft_signin=False, registration_enabled=False)
+    app = create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
+    with TestClient(app) as client:
+        response = client.post("/api/auth/microsoft/start", json={"mode": "login"})
+        assert response.status_code == 403
+        assert rows(client, "SELECT * FROM users") == []
+        assert rows(client, "SELECT * FROM ms_flows") == []
+
+
+def test_device_binder_cookie_lasts_as_long_as_the_code(legacy_client):
+    response = legacy_client.post("/api/auth/microsoft/start", json={"mode": "login"})
+    lifetime = response.json()["expires_in"]
+    assert lifetime > legacy_client.app.state.config.ms_flow_ttl_s
+    assert f"Max-Age={lifetime}" in response.headers["set-cookie"]
+
+
 def test_health_reports_approved_pkce_mode(pkce_client):
     health = pkce_client.get("/api/health").json()
     assert health["microsoft_signin"] is True

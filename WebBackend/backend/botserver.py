@@ -44,9 +44,19 @@ class BotServerClient:
         config: Config,
         on_event: Callable[[dict], Awaitable[None]] | None = None,
         on_sync: Callable[[dict[str, dict]], Awaitable[None]] | None = None,
+        *,
+        url: str | None = None,
+        token: str | None = None,
+        server_hostname: str | None = None,
+        expected_version: str | None = None,
+        max_retry_s: float = 30.0,
     ) -> None:
         self._config = config
-        self._url = config.botserver_url
+        self._url = url or config.botserver_url
+        self._token = token or config.botserver_token
+        self._server_hostname = server_hostname
+        self._expected_version = expected_version
+        self._max_retry_s = max_retry_s
         self._on_event = on_event
         self._on_sync = on_sync
 
@@ -71,6 +81,7 @@ class BotServerClient:
         self.mc_version: str = ""
         self.capabilities: dict[str, list[str]] = {}
         self.connected = False
+        self.last_error = ""
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -166,24 +177,31 @@ class BotServerClient:
 
     async def _run(self) -> None:
         delay = 1.0
+        # Only valid with TLS; websockets rejects it for ws://.
+        tls_options = (
+            {"server_hostname": self._server_hostname}
+            if self._use_tls and self._server_hostname else {}
+        )
         while not self._closing:
             try:
                 if self._use_tls:
                     self._ssl = self._build_ssl()
                 async with websockets.connect(
                     self._url,
-                    additional_headers={"X-Auth-Token": self._config.botserver_token},
+                    additional_headers={"X-Auth-Token": self._token},
                     ssl=self._ssl,
                     max_size=4 * 1024 * 1024,
                     open_timeout=10,
                     ping_interval=20,
                     ping_timeout=20,
+                    **tls_options,
                 ) as ws:
                     self._ws = ws
                     first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
                     self._validate_sync(first)
 
                     self.connected = True
+                    self.last_error = ""
                     delay = 1.0
                     self._apply_sync(first)
                     self._ready.set()
@@ -197,6 +215,7 @@ class BotServerClient:
             except asyncio.CancelledError:
                 raise
             except (OSError, ConnectionClosed, BotServerError, ValueError, TimeoutError) as error:
+                self.last_error = str(error)
                 if not self._closing:
                     log.warning("bot server connection problem: %s", error)
             except Exception:
@@ -214,10 +233,9 @@ class BotServerClient:
             if self._closing:
                 break
             await asyncio.sleep(delay + random.uniform(0, delay / 4))
-            delay = min(delay * 2, 30.0)
+            delay = min(delay * 2, self._max_retry_s)
 
-    @staticmethod
-    def _validate_sync(message: object) -> None:
+    def _validate_sync(self, message: object) -> None:
         if not isinstance(message, dict) or message.get("type") != "sync":
             raise BotServerError("bot server did not send a sync message")
         version = message.get("protocol_version")
@@ -225,6 +243,12 @@ class BotServerClient:
             raise BotServerError(
                 f"bot server speaks protocol {version!r}, but this backend needs "
                 f"protocol {PROTOCOL_VERSION}; update BotServer and WebBackend together"
+            )
+        mc_version = str(message.get("mc_version") or "")
+        if self._expected_version and mc_version != self._expected_version:
+            raise BotServerError(
+                f"the worker for Minecraft {self._expected_version} was built for "
+                f"{mc_version or 'an unknown version'}"
             )
 
     def _apply_sync(self, message: dict) -> None:

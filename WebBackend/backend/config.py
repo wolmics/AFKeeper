@@ -21,6 +21,9 @@ from . import plans
 BOTCRAFT_CLIENT_ID = "a0ad834d-e78a-4881-87f6-390aa0f4b283"
 
 
+MC_VERSION_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){1,3}")
+
+
 class ConfigError(RuntimeError):
     """Raised when the environment is not usable; the message says how to fix it."""
 
@@ -102,6 +105,20 @@ class Config:
     botserver_client_key: str | None = None
     botserver_allow_insecure_remote: bool = False
     botserver_request_timeout_s: int = 30
+
+    # Version workers. Empty: one BotServer at botserver_url. "process": local
+    # executables in worker_dir. "agent": containers through the worker agent.
+    worker_mode: str = ""
+    worker_dir: str = "workers"
+    worker_agent_socket: str = "/run/afkeeper/agent.sock"
+    # Versions users may pick; empty allows every installed one.
+    worker_versions: tuple[str, ...] = field(default_factory=tuple)
+    default_mc_version: str = ""
+    worker_idle_s: int = 300
+    worker_max: int = 8
+    worker_start_timeout_s: int = 60
+    # Give every Smart bot a worker of its own.
+    worker_isolate_smart: bool = False
 
     auto_restore_bots: bool = False
     token_refresh_margin_s: int = 600
@@ -210,6 +227,16 @@ def load_config() -> Config:
         botserver_client_key=os.environ.get("BOTSERVER_CLIENT_KEY_FILE") or None,
         botserver_allow_insecure_remote=_bool("BOTSERVER_ALLOW_INSECURE_REMOTE", False),
         botserver_request_timeout_s=_int("BOTSERVER_REQUEST_TIMEOUT_S", 30),
+        worker_mode=os.environ.get("WORKER_MODE", "").strip().lower(),
+        worker_dir=os.environ.get("WORKER_DIR", "").strip() or "workers",
+        worker_agent_socket=os.environ.get("WORKER_AGENT_SOCKET", "").strip()
+        or "/run/afkeeper/agent.sock",
+        worker_versions=_split(os.environ.get("WORKER_VERSIONS", "")),
+        default_mc_version=os.environ.get("DEFAULT_MC_VERSION", "").strip(),
+        worker_idle_s=_int("WORKER_IDLE_S", 300),
+        worker_max=_int("WORKER_MAX", 8),
+        worker_start_timeout_s=_int("WORKER_START_TIMEOUT_S", 60),
+        worker_isolate_smart=_bool("WORKER_ISOLATE_SMART", False),
         auto_restore_bots=_bool("AUTO_RESTORE_BOTS", False),
         token_refresh_margin_s=_int("TOKEN_REFRESH_MARGIN_S", 600),
         supervisor_interval_s=_int("SUPERVISOR_INTERVAL_S", 60),
@@ -302,6 +329,20 @@ def validate(config: Config) -> None:
             "BOTSERVER_TOKEN is not set. Run BotServer with --token <random string> and set "
             "the same value here; without it any local process can control the bots."
         )
+    if config.worker_mode not in {"", "process", "agent"}:
+        raise ConfigError("WORKER_MODE must be empty, 'process' or 'agent'")
+    for version in (*config.worker_versions, config.default_mc_version):
+        if version and not MC_VERSION_RE.fullmatch(version):
+            raise ConfigError(f"{version!r} is not a Minecraft version like 1.21.4 or 26.2")
+    if config.default_mc_version and config.worker_versions \
+            and config.default_mc_version not in config.worker_versions:
+        raise ConfigError("DEFAULT_MC_VERSION must be one of WORKER_VERSIONS")
+    if config.worker_idle_s < 0:
+        raise ConfigError("WORKER_IDLE_S must be 0 or more")
+    if config.worker_max < 1:
+        raise ConfigError("WORKER_MAX must be at least 1")
+    if config.worker_start_timeout_s < 5:
+        raise ConfigError("WORKER_START_TIMEOUT_S must be at least 5")
     if config.cookie_secure is False and config.public_url.startswith("https://"):
         raise ConfigError("PUBLIC_URL is https but COOKIE_SECURE is false.")
 

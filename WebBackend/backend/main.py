@@ -25,6 +25,7 @@ from .errors import ServiceError
 from .microsoft import AuthError, MicrosoftAuth
 from .security import RateLimiter, SecretBox
 from .service import BotService
+from .workers import WorkerPool, make_launcher
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +71,14 @@ def create_app(
                     on_event=service.on_event,
                     on_sync=service.on_sync,
                 )
+            elif config.worker_mode:
+                client = WorkerPool(
+                    config,
+                    make_launcher(config),
+                    on_event=service.on_event,
+                    on_sync=service.on_sync,
+                    on_lost=service.on_lost,
+                )
             elif config.botserver_url:
                 client = BotServerClient(
                     config,
@@ -113,6 +122,7 @@ def create_app(
             "backend ready: %s (bot server: %s)",
             config.public_url,
             "simulated" if config.demo_mode else
+            f"version workers, {config.worker_mode}" if config.worker_mode else
             ("enabled" if client is not None else "disabled"),
         )
         try:

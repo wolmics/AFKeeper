@@ -64,8 +64,3 @@ Python packages (WebBackend)
   - cryptography (Apache-2.0 OR BSD-3-Clause)
   - python-dotenv (BSD-3-Clause)
   Transitive packages keep their own licenses.
-
-Website font
-  Plus Jakarta Sans (https://fonts.google.com/specimen/Plus+Jakarta+Sans),
-  loaded from Google Fonts.
-  License: SIL Open Font License 1.1

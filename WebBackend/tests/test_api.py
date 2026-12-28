@@ -26,14 +26,14 @@ def test_demo_page_and_assets_are_served(client):
     assert "GNU GPL v3" in page.text
     assert "Built with" in page.text
     # Step 5: one Microsoft sign-in service, no Botcraft cache linking UI.
-    assert "Safe Microsoft sign-in" in page.text
-    assert "Authorization Code + PKCE" in page.text
     assert "add-account" in page.text
     assert "microsoft-login-hint" in page.text
     assert "add-botcraft" not in page.text
     assert "add-microsoft" not in page.text
     assert "botcraft-auth" not in page.text
     assert "botcraft-note" not in page.text
+    # A self-hosted panel loads nothing from other hosts.
+    assert "fonts.googleapis.com" not in page.text
     assert client.get("/app.js").status_code == 200
     assert client.get("/style.css").status_code == 200
     # The static mount must not shadow the API or its docs.
