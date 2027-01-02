@@ -1,9 +1,9 @@
 diff --git a/MODIFICATIONS.md b/MODIFICATIONS.md
 new file mode 100644
-index 00000000..a3876492
+index 00000000..81e1ecbe
 --- /dev/null
 +++ b/MODIFICATIONS.md
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,37 @@
 +# Modifications to Botcraft
 +
 +AFKeeper uses Botcraft at commit `3e54657a3ccd250657c887baa46a0e43cb0515bf`
@@ -31,6 +31,16 @@ index 00000000..a3876492
 +
 +- Added this file and a modification notice at the top of each changed file.
 +  No code was changed by this notice.
++
++## 2026-12-29
++
++- `botcraft/private_include/botcraft/Network/TCP_Com.hpp`,
++  `botcraft/src/Network/TCP_Com.cpp`,
++  `botcraft/include/botcraft/Network/NetworkManager.hpp` and
++  `botcraft/src/Network/NetworkManager.cpp`: a failed connection throws an
++  error instead of being ignored, a connection may take up to 10 seconds
++  instead of 0.5, an unknown server name no longer ends the process, and
++  `IsConnectionClosed` tells when the connection ended.
 diff --git a/botcraft/include/botcraft/Game/Physics/PhysicsManager.hpp b/botcraft/include/botcraft/Game/Physics/PhysicsManager.hpp
 index 09942004..0f600747 100644
 --- a/botcraft/include/botcraft/Game/Physics/PhysicsManager.hpp
@@ -50,6 +60,27 @@ index 09942004..0f600747 100644
  
          /// @brief Follow minecraft physics related flow in LocalPlayer tick function
          void PhysicsTick();
+diff --git a/botcraft/include/botcraft/Network/NetworkManager.hpp b/botcraft/include/botcraft/Network/NetworkManager.hpp
+index 5d0ac015..cb849d3f 100644
+--- a/botcraft/include/botcraft/Network/NetworkManager.hpp
++++ b/botcraft/include/botcraft/Network/NetworkManager.hpp
+@@ -1,3 +1,6 @@
++// Modified by AFKeeper contributors on 2026-12-29: report failed and lost
++// connections. See MODIFICATIONS.md in this Botcraft folder.
++
+ #pragma once
+ 
+ #include "protocolCraft/Handler.hpp"
+@@ -41,6 +44,9 @@ namespace Botcraft
+         void AddHandler(ProtocolCraft::Handler* h);
+         void Send(const std::shared_ptr<ProtocolCraft::Packet> packet);
+         const ProtocolCraft::ConnectionState GetConnectionState() const;
++        /// True once the connection to the server ended, with or without a
++        /// disconnect packet.
++        bool IsConnectionClosed() const;
+         const std::string& GetMyName() const;
+ 
+         void SendChatMessage(const std::string& message);
 diff --git a/botcraft/private_include/botcraft/Network/Authentifier.hpp b/botcraft/private_include/botcraft/Network/Authentifier.hpp
 index cd87b317..295e6897 100644
 --- a/botcraft/private_include/botcraft/Network/Authentifier.hpp
@@ -93,6 +124,33 @@ index cd87b317..295e6897 100644
          std::string player_display_name;
          std::string mc_access_token;
          std::string mc_player_uuid;
+diff --git a/botcraft/private_include/botcraft/Network/TCP_Com.hpp b/botcraft/private_include/botcraft/Network/TCP_Com.hpp
+index 9b12bd48..930a8687 100644
+--- a/botcraft/private_include/botcraft/Network/TCP_Com.hpp
++++ b/botcraft/private_include/botcraft/Network/TCP_Com.hpp
+@@ -1,3 +1,6 @@
++// Modified by AFKeeper contributors on 2026-12-29: report failed and lost
++// connections. See MODIFICATIONS.md in this Botcraft folder.
++
+ #pragma once
+ 
+ #include <atomic>
+@@ -22,6 +25,8 @@ namespace Botcraft
+         ~TCP_Com();
+ 
+         bool IsInitialized() const;
++        /// True once connecting failed or the connection ended.
++        bool IsClosed() const;
+ 
+         void close();
+ 
+@@ -70,5 +75,6 @@ namespace Botcraft
+ #endif
+ 
+         std::atomic<bool> initialized;
++        std::atomic<bool> closed;
+     };
+ } // Botcraft
 diff --git a/botcraft/src/Game/Physics/PhysicsManager.cpp b/botcraft/src/Game/Physics/PhysicsManager.cpp
 index 2c336a77..fbfbd810 100644
 --- a/botcraft/src/Game/Physics/PhysicsManager.cpp
@@ -278,7 +336,7 @@ index f30d0775..9c763e2e 100644
                  "client_id=" + botcraft_app_id +
                  "&scope=XboxLive.signin%20offline_access" +
 diff --git a/botcraft/src/Network/NetworkManager.cpp b/botcraft/src/Network/NetworkManager.cpp
-index 6c5c487f..dd9e47eb 100644
+index 6c5c487f..a2d2079f 100644
 --- a/botcraft/src/Network/NetworkManager.cpp
 +++ b/botcraft/src/Network/NetworkManager.cpp
 @@ -1,3 +1,6 @@
@@ -288,7 +346,39 @@ index 6c5c487f..dd9e47eb 100644
  #include <functional>
  #include <optional>
  
-@@ -75,6 +78,8 @@ namespace Botcraft
+@@ -60,21 +63,34 @@ namespace Botcraft
+ 
+         state = ConnectionState::Handshake;
+ 
+-        //Start the thread to process the incoming packets
+-        m_thread_process = std::thread(&NetworkManager::WaitForNewPackets, this);
+-
+         com = std::make_shared<TCP_Com>(address, std::bind(&NetworkManager::OnNewRawData, this, std::placeholders::_1));
+ 
+-        // Wait for the communication to be ready before sending any data
++        // Wait for the communication to be ready before sending any data:
++        // writing earlier aborts a connection that is still being made.
+         Utilities::WaitForCondition([&]() {
+-            return com->IsInitialized();
+-        }, 500, 0);
++            return com->IsInitialized() || com->IsClosed();
++        }, 10000, 10);
++        if (!com->IsInitialized())
++        {
++            const std::string target = com->GetIp() + ":" + std::to_string(com->GetPort());
++            const bool refused = com->IsClosed();
++            com->close();
++            com.reset();
++            throw std::runtime_error(refused ?
++                "could not connect to " + target : "no answer from " + target);
++        }
++
++        // Start the thread to process the incoming packets. Not earlier: an
++        // exception above would destroy a running thread and end the process.
++        m_thread_process = std::thread(&NetworkManager::WaitForNewPackets, this);
+ 
+         std::shared_ptr<ServerboundClientIntentionPacket> handshake_packet = std::make_shared<ServerboundClientIntentionPacket>();
+         handshake_packet->SetProtocolVersion(PROTOCOL_VERSION);
          handshake_packet->SetHostName(com->GetIp());
          handshake_packet->SetPort(com->GetPort());
          handshake_packet->SetIntention(static_cast<int>(ConnectionState::Login));
@@ -297,7 +387,18 @@ index 6c5c487f..dd9e47eb 100644
          Send(handshake_packet);
  
          state = ConnectionState::Login;
-@@ -141,7 +146,8 @@ namespace Botcraft
+@@ -135,13 +151,19 @@ namespace Botcraft
+         com.reset();
+     }
+ 
++    bool NetworkManager::IsConnectionClosed() const
++    {
++        return com && com->IsClosed();
++    }
++
+     void NetworkManager::AddHandler(Handler* h)
+     {
+         subscribed.push_back(h);
      }
  
      void NetworkManager::Send(const std::shared_ptr<Packet> packet)
@@ -307,3 +408,69 @@ index 6c5c487f..dd9e47eb 100644
          if (com)
          {
              std::lock_guard<std::mutex> lock(mutex_send);
+diff --git a/botcraft/src/Network/TCP_Com.cpp b/botcraft/src/Network/TCP_Com.cpp
+index 00ff57ce..ec5e5231 100644
+--- a/botcraft/src/Network/TCP_Com.cpp
++++ b/botcraft/src/Network/TCP_Com.cpp
+@@ -1,4 +1,8 @@
++// Modified by AFKeeper contributors on 2026-12-29: report failed and lost
++// connections. See MODIFICATIONS.md in this Botcraft folder.
++
+ #include <functional>
++#include <stdexcept>
+ #include <asio/connect.hpp>
+ #include <asio/write.hpp>
+ #include <asio/ip/udp.hpp>
+@@ -19,14 +23,22 @@ namespace Botcraft
+ {
+     TCP_Com::TCP_Com(const std::string& address,
+         std::function<void(const std::vector<unsigned char>&)> callback)
+-        : socket(io_context), initialized(false)
++        : socket(io_context), initialized(false), closed(false)
+     {
+         NewPacketCallback = callback;
+ 
+         SetIPAndPortFromAddress(address);
+ 
+         asio::ip::tcp::resolver resolver(io_context);
+-        asio::ip::tcp::resolver::results_type results = resolver.resolve(ip, std::to_string(port));
++        asio::ip::tcp::resolver::results_type results;
++        try
++        {
++            results = resolver.resolve(ip, std::to_string(port));
++        }
++        catch (const std::exception&)
++        {
++            throw std::runtime_error("could not find a server named " + ip);
++        }
+         LOG_INFO("Trying to connect to " << ip << ":" << port);
+         asio::async_connect(socket, results,
+             std::bind(&TCP_Com::handle_connect, this,
+@@ -50,6 +62,11 @@ namespace Botcraft
+         return initialized;
+     }
+ 
++    bool TCP_Com::IsClosed() const
++    {
++        return closed;
++    }
++
+     void TCP_Com::SendPacket(const std::vector<unsigned char>& bytes)
+     {
+         std::vector<unsigned char> sized_packet;
+@@ -107,6 +124,7 @@ namespace Botcraft
+         else
+         {
+             LOG_ERROR("Error when connecting to server. Error code :" << error);
++            closed = true;
+         }
+     }
+ 
+@@ -221,6 +239,7 @@ namespace Botcraft
+     void TCP_Com::do_close()
+     {
+         socket.close();
++        closed = true;
+     }
+ 
+     void TCP_Com::SetIPAndPortFromAddress(const std::string& address)

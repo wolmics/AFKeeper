@@ -94,7 +94,13 @@ namespace botserver
 
             bool ShouldBeClosed() const override
             {
-                return TClient::GetShouldBeClosed();
+                if (TClient::GetShouldBeClosed())
+                {
+                    return true;
+                }
+                // A server that crashes or a lost line sends no disconnect packet.
+                const auto network_manager = TClient::GetNetworkManager();
+                return network_manager && network_manager->IsConnectionClosed();
             }
 
             std::string KickReason() const override
@@ -571,6 +577,20 @@ namespace botserver
         return snapshot_;
     }
 
+    namespace
+    {
+        /// The connection can close just before its last packet, which holds the
+        /// kick reason, has been processed.
+        std::string FinalReason(const BotClientOps& client)
+        {
+            for (int i = 0; i < 10 && client.KickReason().empty(); ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return client.KickReason();
+        }
+    }
+
     void BotInstance::Run()
     {
         Botcraft::Logger::GetInstance().RegisterThread("bot " + config_.id);
@@ -628,7 +648,7 @@ namespace botserver
                 }
                 else if (client->ShouldBeClosed())
                 {
-                    failure = client->KickReason();
+                    failure = FinalReason(*client);
                     if (failure.empty())
                     {
                         failure = "disconnected during login";
@@ -650,7 +670,10 @@ namespace botserver
                         RunConnection(static_cast<ConnectionBotClient&>(*client));
                     }
 
-                    failure = client->KickReason();
+                    if (!stop_ && !low_health_stop_)
+                    {
+                        failure = FinalReason(*client);
+                    }
                 }
 
                 client->Disconnect();
