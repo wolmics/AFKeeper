@@ -21,13 +21,11 @@ tokens.
 Users can change their own password in **Settings → Change password**. It needs
 the current password and signs out the other sessions of that user.
 
-Microsoft sign-in and Minecraft account linking run in WebBackend through one
-auth service. For an approved app, set `MS_CLIENT_ID` and register
+Website logins are a user name and a password; no email is asked for or stored. Microsoft sign-in only links Minecraft
+accounts to the user who is signed in. For an approved app, set `MS_CLIENT_ID` and register
 `https://<your host>/api/auth/microsoft/callback` as the redirect URI (or set
 `MS_REDIRECT_URI` to match); sign-in then opens in the browser with
-Authorization Code + PKCE. `MICROSOFT_SIGNIN=true` allows website login
-with Microsoft, which creates users without an invite; account linking works
-with the same app either way. Private
+Authorization Code + PKCE. Private
 self-hosting can instead set `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` to use
 Botcraft's public app ID with the legacy device-code flow (open
 `https://www.microsoft.com/link` and enter a code). That fallback is not
@@ -60,8 +58,6 @@ sh scripts/fetch-botcraft.sh
    - `BOTSERVER_TOKEN`: `openssl rand -hex 32`
    - `ADMIN_SETUP_TOKEN` (`openssl rand -hex 16`): required in production. It
      is the secret for the first-admin setup form.
-   - `ADMIN_EMAILS` (optional): comma-separated allowlist for the first admin
-     email. It does not promote anyone automatically.
    - `MS_CLIENT_ID` and `MS_REDIRECT_URI` (or `MS_TENANT`/`MS_CLIENT_SECRET`):
      approved Microsoft app for browser PKCE sign-in and account linking. For
      private self-hosting only, `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` enables the
@@ -86,10 +82,10 @@ sh scripts/fetch-botcraft.sh
    `docker compose logs backend` for `connected to bot server wss://botserver:8765`.
 
 5. Open the website. Because no admin exists yet, it shows the **first-time
-   setup** card. Enter your `ADMIN_EMAILS` address, a password and
-   `ADMIN_SETUP_TOKEN`. That creates the first admin with the Full preset.
-6. Open **Admin → Create user**, enter the user's email, pick a preset
-   (Starter, Standard or Full) and optionally override limits. Copy the one-time
+   setup** card. Choose a user name and a password and enter
+   `ADMIN_SETUP_TOKEN`. That creates the first admin.
+6. Open **Admin → Create user**, enter a user name and the user's limits
+   (accounts, instances and Smart instances). Copy the one-time
    invite link and send it to the user. They open it, set a password and are
    signed in. Then they can link a Minecraft account and start a bot.
 
@@ -248,9 +244,8 @@ WantedBy=multi-user.target
 - Users can change their own password in Settings; check that the change
   signs out other sessions.
 - Check the audit log in the Admin tab after admin changes.
-- Keep `REGISTRATION_ENABLED=false` unless you want public sign-up. Keep
-  `MICROSOFT_SIGNIN=false` unless you want website Microsoft sign-in. Both are
-  off by default.
+- Keep registration closed in **Admin → Registration** unless you want public
+  sign-up, and check the limits for new users there first. It is off by default.
 - Optional: add mutual TLS (see the TLS section above).
 
 ## Caveats

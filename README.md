@@ -43,14 +43,14 @@ The person who runs the server decides who gets in. Accounts are invite-only by
 default. Admins set limits per user for linked accounts, bots and Smart bots,
 and every admin change goes to an audit log.
 
-![Admin panel with users, presets and limits](docs/images/admin.png)
+![Admin panel with users and limits](docs/images/admin.png)
 
 The screenshots show demo mode, so the accounts and bots in them are simulated.
 
 ### Rules for use
 
 - Use only Minecraft accounts that you own. Linking checks that the account
-  owns Minecraft: Java Edition, and each account runs one bot at a time.
+  owns Minecraft: Java Edition, and each account joins a server only once.
 - Ask the server owner first. Many servers do not allow bots or AFK clients.
 - Follow the [Minecraft EULA](https://www.minecraft.net/eula) and the
   [Minecraft Usage Guidelines](https://www.minecraft.net/usage-guidelines).
@@ -103,7 +103,7 @@ git clone https://github.com/wolmics/AFKeeper.git afkeeper
 cd afkeeper
 sh scripts/fetch-botcraft.sh        # clones Botcraft at the pinned commit
 cd deploy
-cp .env.example .env                # set PUBLIC_URL, secrets and admin email
+cp .env.example .env                # set PUBLIC_URL, and secrets
 docker compose up -d --build
 ```
 

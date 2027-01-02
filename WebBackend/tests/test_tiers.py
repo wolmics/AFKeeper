@@ -36,9 +36,7 @@ def plan_client(tmp_path):
         cookie_secure=False,
         supervisor_interval_s=3600,
         auth_start_rate_limit=10_000,
-        default_preset="starter",
         registration_enabled=True,
-        admin_emails=("admin@example.com",),
         admin_setup_token=SETUP_TOKEN,
     )
     app = create_app(config)
@@ -46,24 +44,23 @@ def plan_client(tmp_path):
         yield client
 
 
-def register(client: TestClient, email: str, name: str | None = None) -> dict:
+def register(client: TestClient, username: str, name: str | None = None) -> dict:
     response = client.post(
         "/api/auth/register",
-        json={"email": email, "password": PASSWORD, "display_name": name},
+        json={"username": username, "password": PASSWORD},
         headers=ORIGIN,
     )
     assert response.status_code == 200, response.text
     return response.json()
 
 
-def setup_admin(client: TestClient, email: str = "admin@example.com") -> dict:
+def setup_admin(client: TestClient, username: str = "admin") -> dict:
     response = client.post(
         "/api/auth/setup",
         json={
-            "email": email,
+            "username": username,
             "password": ADMIN_PASSWORD,
             "setup_token": SETUP_TOKEN,
-            "display_name": "Admin",
         },
         headers=ORIGIN,
     )
@@ -71,10 +68,10 @@ def setup_admin(client: TestClient, email: str = "admin@example.com") -> dict:
     return response.json()
 
 
-def login_password(client: TestClient, email: str, password: str):
+def login_password(client: TestClient, username: str, password: str):
     return client.post(
         "/api/auth/login",
-        json={"email": email, "password": password},
+        json={"username": username, "password": password},
         headers=ORIGIN,
     )
 
@@ -83,9 +80,9 @@ def logout(client: TestClient) -> None:
     assert client.post("/api/auth/logout", headers=ORIGIN).status_code == 200
 
 
-def create_invited(client: TestClient, email: str, **fields) -> dict:
+def create_invited(client: TestClient, username: str, **fields) -> dict:
     response = client.post(
-        "/api/admin/users", json={"email": email, **fields}, headers=ORIGIN
+        "/api/admin/users", json={"username": username, "max_accounts": 3, "max_bots": 3, "max_smart_bots": 0, **fields}, headers=ORIGIN
     )
     assert response.status_code == 201, response.text
     return response.json()
@@ -140,29 +137,20 @@ def bot_row(client: TestClient, bot_id: str) -> dict:
 def test_first_admin_setup_and_health_flag(plan_client):
     health = plan_client.get("/api/health").json()
     assert health["setup_required"] is True
-    assert [preset["slug"] for preset in health["presets"]] == ["starter", "standard", "full"]
+    assert "presets" not in health
     assert health["registration"] is True
-    assert health["microsoft_signin"] is False
     assert health["password_min_length"] == 10
 
     wrong = plan_client.post(
         "/api/auth/setup",
-        json={"email": "admin@example.com", "password": ADMIN_PASSWORD, "setup_token": "nope"},
+        json={"username": "admin", "password": ADMIN_PASSWORD, "setup_token": "nope"},
         headers=ORIGIN,
     )
     assert wrong.status_code == 403
 
-    not_allowed = plan_client.post(
-        "/api/auth/setup",
-        json={"email": "other@example.com", "password": ADMIN_PASSWORD, "setup_token": SETUP_TOKEN},
-        headers=ORIGIN,
-    )
-    assert not_allowed.status_code == 403
-    assert "ADMIN_EMAILS" in not_allowed.json()["message"]
-
     weak = plan_client.post(
         "/api/auth/setup",
-        json={"email": "admin@example.com", "password": "short", "setup_token": SETUP_TOKEN},
+        json={"username": "admin", "password": "short", "setup_token": SETUP_TOKEN},
         headers=ORIGIN,
     )
     assert weak.status_code == 400
@@ -171,8 +159,6 @@ def test_first_admin_setup_and_health_flag(plan_client):
     me = plan_client.get("/api/me").json()
     assert me["is_admin"] is True
     assert "tier" not in me
-    assert me["plan"]["preset"] == "full"
-    assert me["plan"]["name"] == "Full"
     assert me["plan"]["max_accounts"] == 20
     assert me["plan"]["max_bots"] == 10
     assert me["plan"]["max_smart_bots"] == 10
@@ -185,17 +171,17 @@ def test_first_admin_setup_and_health_flag(plan_client):
     logout(plan_client)
     again = plan_client.post(
         "/api/auth/setup",
-        json={"email": "admin@example.com", "password": ADMIN_PASSWORD, "setup_token": SETUP_TOKEN},
+        json={"username": "admin", "password": ADMIN_PASSWORD, "setup_token": SETUP_TOKEN},
         headers=ORIGIN,
     )
     assert again.status_code == 409
     assert "already" in again.json()["message"].lower()
 
-    assert login_password(plan_client, "admin@example.com", ADMIN_PASSWORD).status_code == 200
+    assert login_password(plan_client, "admin", ADMIN_PASSWORD).status_code == 200
     overview = plan_client.get("/api/admin/overview").json()
-    assert len(overview["presets"]) == 3
+    assert "presets" not in overview
     assert overview["audit"][0]["action"] == "admin.setup"
-    assert overview["audit"][0]["detail"]["email"] == "admin@example.com"
+    assert overview["audit"][0]["actor_label"] == "admin"
     audit_text = json.dumps(overview["audit"])
     assert ADMIN_PASSWORD not in audit_text
     assert SETUP_TOKEN not in audit_text
@@ -203,12 +189,10 @@ def test_first_admin_setup_and_health_flag(plan_client):
 
 
 def test_password_registration_login_and_session(plan_client):
-    created = register(plan_client, "player@example.com", "Player")
+    created = register(plan_client, "player", "Player")
     me = plan_client.get("/api/me").json()
     assert me["id"] == created["user_id"]
     assert "tier" not in me
-    assert me["plan"]["preset"] == "starter"
-    assert me["plan"]["name"] == "Starter"
     assert me["plan"]["max_accounts"] == 3
     assert me["plan"]["max_bots"] == 3
     assert me["plan"]["max_smart_bots"] == 0
@@ -219,20 +203,20 @@ def test_password_registration_login_and_session(plan_client):
     logout(plan_client)
     assert plan_client.get("/api/me").status_code == 401
 
-    wrong = login_password(plan_client, "player@example.com", "wrong password")
+    wrong = login_password(plan_client, "player", "wrong password")
     assert wrong.status_code == 401
 
-    good = login_password(plan_client, "player@example.com", PASSWORD)
+    good = login_password(plan_client, "player", PASSWORD)
     assert good.status_code == 200, good.text
     assert plan_client.get("/api/me").status_code == 200
 
 
 def test_password_is_hashed_and_session_is_not_stored_plaintext(plan_client):
-    register(plan_client, "hash@example.com")
+    register(plan_client, "hash")
     connection = sqlite3.connect(plan_client.app.state.config.db_path)
     connection.row_factory = sqlite3.Row
     user = connection.execute(
-        "SELECT password_hash FROM users WHERE email = 'hash@example.com'"
+        "SELECT password_hash FROM users WHERE username = 'hash'"
     ).fetchone()
     session = connection.execute("SELECT token_hash FROM sessions").fetchone()
     connection.close()
@@ -244,24 +228,24 @@ def test_password_is_hashed_and_session_is_not_stored_plaintext(plan_client):
 
 
 def test_duplicate_and_weak_registration_are_refused(plan_client):
-    register(plan_client, "player@example.com")
+    register(plan_client, "player")
     duplicate = plan_client.post(
         "/api/auth/register",
-        json={"email": "PLAYER@example.com", "password": PASSWORD},
+        json={"username": "PLAYER", "password": PASSWORD},
         headers=ORIGIN,
     )
     assert duplicate.status_code == 409
 
     weak = plan_client.post(
         "/api/auth/register",
-        json={"email": "other@example.com", "password": "short"},
+        json={"username": "other", "password": "short"},
         headers=ORIGIN,
     )
     assert weak.status_code == 400
 
 
 def test_starter_limits_and_smart_bots_require_slots(plan_client):
-    register(plan_client, "starter@example.com", "Starter")
+    register(plan_client, "starter", "Starter")
     accounts = [demo_account(plan_client, f"Starter{n}") for n in range(3)]
 
     fourth = plan_client.post(
@@ -292,33 +276,33 @@ def test_starter_limits_and_smart_bots_require_slots(plan_client):
     assert plan_client.get("/api/admin/overview").status_code == 403
 
 
-def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
+def test_admin_chooses_limits_and_they_are_enforced(plan_client):
     setup_admin(plan_client)
     created = create_invited(
         plan_client,
-        "player@example.com",
-        display_name="Player",
-        quota_preset="standard",
+        "player",
+        max_accounts=10,
+        max_bots=6,
+        max_smart_bots=2,
     )
     assert created["purpose"] == "invite"
     assert created["url"].startswith("http://testserver/?invite=")
     assert created["expires_at"] > time.time()
     user = created["user"]
     assert user["status"] == "invited"
-    assert user["quota_preset"] == "standard"
     assert (user["max_accounts"], user["max_bots"], user["max_smart_bots"]) == (10, 6, 2)
     assert user["is_admin"] is False and user["has_password"] is False
 
     logout(plan_client)
-    early = login_password(plan_client, "player@example.com", USER_PASSWORD)
+    early = login_password(plan_client, "player", USER_PASSWORD)
     assert early.status_code == 401
 
     token = invite_token(created["url"])
     info = plan_client.get(f"/api/auth/invites/{token}")
     assert info.status_code == 200, info.text
     assert info.json()["purpose"] == "invite"
-    assert info.json()["email"] == "player@example.com"
-    assert info.json()["display_name"] == "Player"
+    assert info.json()["username"] == "player"
+    assert info.json()["display_name"] == "player"
     assert plan_client.get("/api/auth/invites/not-a-real-token").status_code == 404
 
     wrong_origin = plan_client.post(
@@ -337,11 +321,9 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
 
     accept(plan_client, created["url"])
     me = plan_client.get("/api/me").json()
-    assert me["email"] == "player@example.com"
+    assert me["username"] == "player"
     assert me["is_admin"] is False
     assert me["has_password"] is True
-    assert me["plan"]["preset"] == "standard"
-    assert me["plan"]["name"] == "Standard"
     assert me["plan"]["max_accounts"] == 10
     assert me["plan"]["max_bots"] == 6
     assert me["plan"]["max_smart_bots"] == 2
@@ -360,7 +342,7 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     assert first.status_code == 201 and second.status_code == 201
     third_smart = start_bot(plan_client, accounts[2]["id"], "SMART")
     assert third_smart.status_code == 409
-    assert "at most 2 Smart bots" in third_smart.json()["message"]
+    assert "at most 2 Smart instances" in third_smart.json()["message"]
 
     afk_bot_id = None
     for index in range(2, 6):
@@ -370,7 +352,7 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
             afk_bot_id = started.json()["bot_id"]
     seventh = start_bot(plan_client, accounts[6]["id"], "CONNECTION")
     assert seventh.status_code == 409
-    assert "at most 6 bots" in seventh.json()["message"]
+    assert "at most 6 instances" in seventh.json()["message"]
 
     said = plan_client.post(
         f"/api/bots/{first.json()['bot_id']}/commands",
@@ -386,7 +368,7 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     assert afk_command.status_code == 409
 
     logout(plan_client)
-    assert login_password(plan_client, "admin@example.com", ADMIN_PASSWORD).status_code == 200
+    assert login_password(plan_client, "admin", ADMIN_PASSWORD).status_code == 200
     user_id = user["id"]
 
     custom = plan_client.patch(
@@ -396,23 +378,22 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     )
     assert custom.status_code == 200, custom.text
     updated = custom.json()["user"]
-    assert updated["quota_preset"] == "standard"
     assert (updated["max_accounts"], updated["max_bots"], updated["max_smart_bots"]) == (10, 7, 3)
 
     full = plan_client.patch(
-        f"/api/admin/users/{user_id}", json={"quota_preset": "full"}, headers=ORIGIN
+        f"/api/admin/users/{user_id}", json={"max_accounts": 20, "max_bots": 10, "max_smart_bots": 10}, headers=ORIGIN
     ).json()["user"]
-    assert (full["quota_preset"], full["max_accounts"], full["max_bots"], full["max_smart_bots"]) == (
-        "full", 20, 10, 10,
+    assert (full["max_accounts"], full["max_bots"], full["max_smart_bots"]) == (
+        20, 10, 10,
     )
 
     mixed = plan_client.patch(
         f"/api/admin/users/{user_id}",
-        json={"quota_preset": "starter", "max_bots": 4, "max_smart_bots": 1},
+        json={"max_accounts": 3, "max_bots": 4, "max_smart_bots": 1},
         headers=ORIGIN,
     ).json()["user"]
-    assert (mixed["quota_preset"], mixed["max_accounts"], mixed["max_bots"], mixed["max_smart_bots"]) == (
-        "starter", 3, 4, 1,
+    assert (mixed["max_accounts"], mixed["max_bots"], mixed["max_smart_bots"]) == (
+        3, 4, 1,
     )
 
     bad_smart = plan_client.patch(
@@ -420,11 +401,6 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
     )
     assert bad_smart.status_code == 400
     assert "cannot be higher" in bad_smart.json()["message"]
-    bad_preset = plan_client.patch(
-        f"/api/admin/users/{user_id}", json={"quota_preset": "gold"}, headers=ORIGIN
-    )
-    assert bad_preset.status_code == 400
-    assert "preset" in bad_preset.json()["message"].lower()
     empty = plan_client.patch(f"/api/admin/users/{user_id}", json={}, headers=ORIGIN)
     assert empty.status_code == 400
     negative = plan_client.patch(
@@ -434,7 +410,6 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
 
     overview = plan_client.get("/api/admin/overview").json()
     listed = {item["id"]: item for item in overview["users"]}[user_id]
-    assert listed["quota_preset"] == "starter"
     assert (listed["max_accounts"], listed["max_bots"], listed["max_smart_bots"]) == (3, 4, 1)
     assert any(entry["action"] == "user.update" for entry in overview["audit"])
     assert USER_PASSWORD not in json.dumps(overview["audit"])
@@ -442,7 +417,7 @@ def test_admin_presets_custom_limits_and_quota_enforcement(plan_client):
 
 def test_lowering_limits_keeps_running_bots_but_blocks_new_actions(plan_client):
     setup_admin(plan_client)
-    created = create_invited(plan_client, "player@example.com", quota_preset="full")
+    created = create_invited(plan_client, "player", max_accounts=20, max_bots=10, max_smart_bots=10)
     user_id = created["user"]["id"]
     logout(plan_client)
     accept(plan_client, created["url"])
@@ -459,14 +434,14 @@ def test_lowering_limits_keeps_running_bots_but_blocks_new_actions(plan_client):
     assert command.status_code == 204
 
     logout(plan_client)
-    assert login_password(plan_client, "admin@example.com", ADMIN_PASSWORD).status_code == 200
+    assert login_password(plan_client, "admin", ADMIN_PASSWORD).status_code == 200
     lowered = plan_client.patch(
-        f"/api/admin/users/{user_id}", json={"quota_preset": "starter"}, headers=ORIGIN
+        f"/api/admin/users/{user_id}", json={"max_accounts": 3, "max_bots": 3, "max_smart_bots": 0}, headers=ORIGIN
     )
     assert lowered.status_code == 200, lowered.text
 
     logout(plan_client)
-    assert login_password(plan_client, "player@example.com", USER_PASSWORD).status_code == 200
+    assert login_password(plan_client, "player", USER_PASSWORD).status_code == 200
     bots = plan_client.get("/api/bots").json()
     assert {bot["bot_id"] for bot in bots} == {bot1, bot2}
     me = plan_client.get("/api/me").json()
@@ -507,8 +482,7 @@ def test_restore_respects_bot_limit_and_disabled_owner(plan_client):
     setup_admin(plan_client)
     created = create_invited(
         plan_client,
-        "restore@example.com",
-        quota_preset="starter",
+        "restore",
         max_bots=2,
         max_smart_bots=0,
     )
@@ -529,11 +503,11 @@ def test_restore_respects_bot_limit_and_disabled_owner(plan_client):
     asyncio.run(service._restore(bot_row(plan_client, bot1)))
     after = bot_row(plan_client, bot1)
     assert after["stopped_at"] is not None
-    assert "bot limit" in after["last_error"]
+    assert "at most 2 instances" in after["last_error"]
     assert bot1 not in service.bots.snapshot
 
     logout(plan_client)
-    assert login_password(plan_client, "admin@example.com", ADMIN_PASSWORD).status_code == 200
+    assert login_password(plan_client, "admin", ADMIN_PASSWORD).status_code == 200
     disabled = plan_client.post(f"/api/admin/users/{user_id}/disable", headers=ORIGIN)
     assert disabled.status_code == 200
     assert disabled.json()["bots_stopped"] == 2
@@ -552,7 +526,7 @@ def test_removed_botcraft_routes_and_demo_microsoft_link_are_gone(plan_client):
     assert health["microsoft_auth_mode"] is None
     assert health["microsoft_legacy"] is False
 
-    register(plan_client, "linker@example.com", "Linker")
+    register(plan_client, "linker", "Linker")
     blocked = plan_client.post(
         "/api/auth/microsoft/start", json={"mode": "link"}, headers=ORIGIN
     )
@@ -566,7 +540,7 @@ def test_removed_botcraft_routes_and_demo_microsoft_link_are_gone(plan_client):
 def test_disabling_user_stops_bots_and_revokes_access(plan_client):
     setup_admin(plan_client)
     admin_id = plan_client.get("/api/me").json()["id"]
-    created = create_invited(plan_client, "player@example.com", quota_preset="starter")
+    created = create_invited(plan_client, "player")
     user_id = created["user"]["id"]
     logout(plan_client)
     accept(plan_client, created["url"])
@@ -577,7 +551,7 @@ def test_disabling_user_stops_bots_and_revokes_access(plan_client):
     assert player_token
     raw = {"Cookie": f"bs_session={player_token}"}
 
-    assert login_password(plan_client, "admin@example.com", ADMIN_PASSWORD).status_code == 200
+    assert login_password(plan_client, "admin", ADMIN_PASSWORD).status_code == 200
     overview = plan_client.get("/api/admin/overview").json()
     assert overview["stats"]["bots"]["running"] == 1
     assert overview["stats"]["users"]["active"] == 2
@@ -591,7 +565,7 @@ def test_disabling_user_stops_bots_and_revokes_access(plan_client):
 
     assert plan_client.get("/api/me", headers=raw).status_code == 401
     assert plan_client.get("/api/bots", headers=raw).status_code == 401
-    blocked = login_password(plan_client, "player@example.com", USER_PASSWORD)
+    blocked = login_password(plan_client, "player", USER_PASSWORD)
     assert blocked.status_code == 403
     assert "disabled" in blocked.json()["message"].lower()
 
@@ -617,5 +591,5 @@ def test_disabling_user_stops_bots_and_revokes_access(plan_client):
     assert enabled.status_code == 200, enabled.text
     assert enabled.json()["user"]["status"] == "active"
     logout(plan_client)
-    assert login_password(plan_client, "player@example.com", USER_PASSWORD).status_code == 200
+    assert login_password(plan_client, "player", USER_PASSWORD).status_code == 200
     assert plan_client.get("/api/bots").json() == []

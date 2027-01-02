@@ -19,9 +19,6 @@ from .db import Database, now
 def _label(user: Any) -> str:
     if user is None:
         return ""
-    email = getattr(user, "email", None)
-    if email:
-        return str(email)
     display_name = getattr(user, "display_name", None)
     if display_name:
         return str(display_name)

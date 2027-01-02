@@ -2,7 +2,7 @@
 rem SPDX-FileCopyrightText: 2026 AFKeeper contributors
 rem SPDX-License-Identifier: GPL-3.0-only
 rem Scripted API check against a running demo stack (run-test.bat demo).
-rem Creates a demo user (Full preset), an account and a bot, sends a command and stops it.
+rem Creates a demo user (default limits), an account and a bot, sends a command and stops it.
 rem   smoke-test.bat                     against http://127.0.0.1:8000
 rem   smoke-test.bat http://127.0.0.1:9000
 setlocal EnableExtensions
@@ -23,7 +23,7 @@ curl -s "%BASE%/api/health"
 echo.
 
 echo == demo sign-in
-> "%TMPD%\login.json" echo {"username":"bat-tester","preset":"full"}
+> "%TMPD%\login.json" echo {"username":"bat-tester"}
 curl -s -c "%JAR%" -H "Content-Type: application/json" --data-binary "@%TMPD%\login.json" "%BASE%/api/auth/demo"
 if errorlevel 1 goto :failed
 echo.

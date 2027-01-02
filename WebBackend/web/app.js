@@ -13,6 +13,8 @@ const state = {
   source: null,
   view: null,
   accountId: null,
+  botId: null, // instance from the URL, "new", or null for the first one
+  keepForm: false,
   formFor: null,
   busy: false,
   chat: new Map(),
@@ -94,6 +96,7 @@ function showAuth() {
   state.bots = [];
   state.admin = null;
   state.accountId = null;
+  state.botId = null;
   state.formFor = null;
   state.chat.clear();
   $("account-list").replaceChildren();
@@ -108,10 +111,10 @@ function showForm(name) {
 }
 
 /* Views live in the URL hash, so every account panel has its own link:
-   #/account/<id>, #/add, #/settings, #/admin. */
+   #/account/<id>, #/account/<id>/<instance or "new">, #/add, #/settings, #/admin. */
 function route() {
   if (!state.me) return;
-  const [, page, id] = location.hash.split("/");
+  const [, page, id, botId] = location.hash.split("/");
   let view = ["add", "settings", "admin"].includes(page) ? page : "account";
   if (view === "admin" && !state.me.is_admin) view = "account";
   if (view === "account") {
@@ -119,6 +122,7 @@ function route() {
       || state.accounts.find((account) => account.id === state.accountId)
       || state.accounts[0];
     if (wanted) state.accountId = wanted.id;
+    if (wanted) state.botId = wanted.id === id ? botId || null : null;
     else view = "add";
   }
   const changed = state.view !== view;
@@ -142,16 +146,14 @@ function route() {
 
 /* ---------- signed-out forms ---------- */
 
-function fillPresetSelect(select, presets, selected = "starter") {
-  select.replaceChildren();
-  for (const preset of presets) {
-    const option = document.createElement("option");
-    option.value = preset.slug;
-    option.textContent = `${preset.name} (${preset.max_accounts} / ${preset.max_bots} / ${preset.max_smart_bots})`;
-    option.title = `${preset.max_accounts} accounts, ${preset.max_bots} bots, ${preset.max_smart_bots} Smart bots`;
-    select.append(option);
-  }
-  if ([...select.options].some((option) => option.value === selected)) select.value = selected;
+// The three limits an admin chooses, from the number fields "<prefix>-accounts",
+// "<prefix>-bots" and "<prefix>-smart".
+function readLimits(prefix) {
+  return {
+    max_accounts: Number($(`${prefix}-accounts`).value),
+    max_bots: Number($(`${prefix}-bots`).value),
+    max_smart_bots: Number($(`${prefix}-smart`).value),
+  };
 }
 
 function passwordMin() {
@@ -161,13 +163,8 @@ function passwordMin() {
 function applyHealthUi() {
   const health = state.health || {};
   $("demo-login-form").classList.toggle("hidden", !health.demo_mode);
-  $("microsoft-login-box").classList.toggle("hidden", !health.microsoft_signin);
-  $("microsoft-login-hint").classList.toggle("hidden", !health.microsoft_legacy);
   $("to-register").classList.toggle("hidden", !health.registration);
   if (!health.registration) showForm("login");
-  if (!$("demo-preset").options.length) {
-    fillPresetSelect($("demo-preset"), health.presets || [], "standard");
-  }
   for (const id of [
     "setup-password", "token-password", "token-confirm", "register-password",
     "password-new", "password-confirm",
@@ -202,11 +199,16 @@ async function loadTokenInfo() {
   try {
     const info = await api(`/auth/invites/${encodeURIComponent(state.inviteToken)}`);
     state.invitePurpose = info.purpose;
-    text("token-title", info.purpose === "reset" ? "Choose a new password" : "Set your password");
-    const who = info.email || info.display_name || "your account";
+    text("token-title", info.purpose === "reset" ? "Choose a new password" : "Create your login");
+    $("token-username-row").classList.toggle("hidden", Boolean(info.username));
+    $("token-username").required = !info.username;
+    const who = info.username || info.display_name || "your account";
     text("token-desc", info.purpose === "reset"
-      ? `Set a new password for ${who}. All other sessions will be signed out.`
-      : `Create a password for ${who}. You will be signed in right away.`);
+      ? `Set a new password for ${who}. Your other sessions are signed out and your linked `
+        + "Minecraft accounts are removed, so nobody else can reach them. Link them again afterwards."
+      : info.purpose === "admin"
+        ? `Choose the login for ${who}. This user becomes an admin and keeps its Minecraft accounts.`
+        : `Choose the login for ${who}. You will be signed in right away.`);
     form.classList.remove("hidden");
     button.disabled = false;
   } catch (error) {
@@ -233,7 +235,7 @@ async function submitTokenForm(event) {
   try {
     await api(`/auth/invites/${encodeURIComponent(state.inviteToken)}`, {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, username: $("token-username").value.trim() || null }),
     });
     state.inviteToken = null;
     history.replaceState(null, "", "/");
@@ -252,12 +254,11 @@ function renderUser() {
   const plan = me.plan;
   const demo = Boolean(state.health && state.health.demo_mode);
 
-  text("top-name", me.display_name || me.email || "");
+  text("top-name", me.display_name);
   $("admin-link").classList.toggle("hidden", !me.is_admin);
 
-  text("settings-name", me.display_name || "None");
-  text("settings-email", me.email || "None");
-  text("settings-auth", me.has_password ? "Email and password" : demo ? "Demo" : "Microsoft");
+  text("settings-name", me.display_name);
+  text("settings-auth", me.has_password ? "User name and password" : demo ? "Demo" : "None");
   text("limit-accounts", `${me.usage.accounts} of ${plan.max_accounts}`);
   text("limit-bots", `${me.usage.bots} of ${plan.max_bots}`);
   text("limit-smart", `${me.usage.smart_bots || 0} of ${plan.max_smart_bots}`);
@@ -266,14 +267,14 @@ function renderUser() {
   $("password-unavailable").classList.toggle("hidden", me.has_password);
   text("password-unavailable", demo
     ? "Demo users have no password."
-    : "You sign in with Microsoft, so there is no password to change here.");
+    : "This user has no password yet. Ask an admin for an invite link.");
 }
 
 async function loadMe() {
   state.me = await api("/me");
   state.accounts = state.me.accounts || [];
-  for (const id of state.chat.keys()) {
-    if (!state.accounts.some((account) => account.id === id)) state.chat.delete(id);
+  for (const key of state.chat.keys()) {
+    if (!state.accounts.some((account) => key.startsWith(account.id + "|"))) state.chat.delete(key);
   }
   renderUser();
   renderAddPanel();
@@ -329,8 +330,26 @@ function kindLabel(kind) {
   return kind || "?";
 }
 
-function botFor(accountId) {
-  return state.bots.find((bot) => bot.account_id === accountId) || null;
+function botsFor(accountId) {
+  // By server, so an instance keeps its place when it is replaced.
+  return state.bots.filter((bot) => bot.account_id === accountId)
+    .sort((a, b) => serverOf(a).localeCompare(serverOf(b)));
+}
+
+/* The instance the account panel shows, or null for a new one. */
+function currentBot() {
+  if (state.botId === "new") return null;
+  const bots = botsFor(state.accountId);
+  return bots.find((bot) => bot.bot_id === state.botId) || bots[0] || null;
+}
+
+function openInstance(accountId, botId) {
+  history.replaceState(null, "", `#/account/${accountId}/${botId}`);
+  route();
+}
+
+function serverOf(settings) {
+  return `${settings.host}:${settings.port}`;
 }
 
 function isRunning(bot) {
@@ -352,6 +371,16 @@ function describeState(account, bot) {
   return { label: "Offline", css: "" };
 }
 
+function describeAccount(account) {
+  const bots = botsFor(account.id);
+  if (bots.length < 2 || account.reauth_required) return describeState(account, bots[0] || null);
+  const online = bots.filter((bot) => bot.state === "connected").length;
+  return {
+    label: `${online} of ${bots.length} online`,
+    css: online === bots.length ? "state-connected" : bots.some(isRunning) ? "state-connecting" : "state-problem",
+  };
+}
+
 function renderSidebar() {
   const plan = state.me.plan;
   text("account-usage", `${state.accounts.length}/${plan.max_accounts}`);
@@ -362,7 +391,7 @@ function renderSidebar() {
     id: account.id,
     name: account.mc_name,
     selected: state.view === "account" && account.id === state.accountId,
-    ...describeState(account, botFor(account.id)),
+    ...describeAccount(account),
   }));
   // Status arrives every second; rebuilding would drop focus and clicks.
   const list = $("account-list");
@@ -403,7 +432,7 @@ function renderAddPanel() {
   if (full) {
     note = `You have reached your limit of ${state.me.plan.max_accounts} accounts. An admin can raise it.`;
   } else if (health.demo_mode) {
-    note = "Demo mode: the account and its bot are simulated.";
+    note = "Demo mode: the account and its instances are simulated.";
   } else if (!health.microsoft_auth) {
     note = "Microsoft sign-in is not set up on this server. The operator has to set MS_CLIENT_ID "
       + "and MS_REDIRECT_URI, or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for private use.";
@@ -422,21 +451,60 @@ function currentAccount() {
 function renderAccountPanel() {
   const account = currentAccount();
   if (!account) return;
-  const switched = state.formFor !== account.id;
-  if (switched) {
-    fillBotForm(account);
+  const bot = currentBot();
+  const key = `${account.id}/${bot ? bot.bot_id : "new"}`;
+  // While settings are being applied the instance is replaced; keep the form.
+  if (state.formFor !== key && !state.busy) {
+    state.formFor = key;
+    if (!state.keepForm) fillBotForm(account, bot);
     $("chat-input").value = "";
     renderChat();
     loadChat(account.id);
   }
+  if (!state.busy) state.keepForm = false;
+  renderInstances(account, bot);
   renderStatus(account);
   updateFormState();
 }
 
+function renderInstances(account, selected) {
+  const bots = botsFor(account.id);
+  const list = $("instance-list");
+  list.classList.toggle("hidden", bots.length === 0);
+  const rows = bots.map((bot) => ({
+    id: bot.bot_id,
+    name: bot.port === 25565 ? bot.host : serverOf(bot),
+    ...describeState(account, bot),
+  }));
+  rows.push({ id: "new", name: "New instance", label: "", css: "" });
+  const current = selected ? selected.bot_id : "new";
+  const signature = JSON.stringify([account.id, current, rows]);
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
+  const focused = document.activeElement && document.activeElement.dataset.instance;
+  list.replaceChildren(...rows.map((row) => {
+    const link = document.createElement("a");
+    link.href = `#/account/${account.id}/${row.id}`;
+    link.dataset.instance = row.id;
+    if (row.id === current) link.setAttribute("aria-current", "page");
+    link.append(row.name);
+    if (row.label) {
+      const status = document.createElement("small");
+      status.className = "state " + row.css;
+      status.textContent = row.label;
+      link.append(status);
+    }
+    return link;
+  }));
+  if (focused) list.querySelector(`[data-instance="${focused}"]`)?.focus();
+}
+
 function renderStatus(account) {
-  const bot = botFor(account.id);
+  const bot = currentBot();
   const running = isRunning(bot);
-  const { label, css } = describeState(account, bot);
+  const { label, css } = !bot && botsFor(account.id).length > 0
+    ? { label: "New instance", css: "" }
+    : describeState(account, bot);
   if ($("account-name").textContent !== account.mc_name || !$("account-avatar").firstChild) {
     $("account-avatar").replaceChildren(avatar(account.mc_name));
   }
@@ -445,13 +513,14 @@ function renderStatus(account) {
   $("bot-state").className = "pill " + css;
 
   const stop = $("stop-button");
-  stop.classList.toggle("hidden", !running);
+  stop.classList.toggle("hidden", !bot);
+  stop.textContent = running ? "Stop" : "Dismiss";
   stop.disabled = state.busy;
 
-  const lastRun = account.last_run;
+  const lastRun = botsFor(account.id).length === 0 ? account.last_run : null;
   let problem = "";
   if (account.reauth_required) {
-    problem = "Microsoft sign-in for this account has expired. Remove it and add it again.";
+    problem = "Microsoft sign-in for this account has expired. Sign in again below.";
   } else if (bot && bot.error) {
     problem = bot.error;
   } else if (!bot && lastRun && lastRun.error) {
@@ -489,8 +558,10 @@ function renderStatus(account) {
     : account.auth_source === "botcraft"
       ? "Linked with an old sign-in method."
       : `Linked ${new Date(account.created_at * 1000).toLocaleDateString()}. Removing it deletes its stored sign-in.`);
-  $("remove-account").disabled = running || state.busy;
-  $("remove-account").title = running ? "Stop the bot first" : "";
+  const anyRunning = botsFor(account.id).some(isRunning);
+  $("relink-account").classList.toggle("hidden", !account.reauth_required);
+  $("remove-account").disabled = anyRunning || state.busy;
+  $("remove-account").title = anyRunning ? "Stop its instances first" : "";
 }
 
 function renderChatInput(bot) {
@@ -503,10 +574,10 @@ function renderChatInput(bot) {
   for (const button of $("actions").querySelectorAll("button")) button.disabled = !ready;
 
   let note = "Start with / to run a server command, for example /home.";
-  if (!isRunning(bot)) note = "Start the bot to use chat.";
-  else if (!allowed) note = "Read-only: an admin has to allow you Smart bots before you can write.";
-  else if (!smart) note = "Read-only: Connection bots cannot write. Change the bot type to Smart.";
-  else if (!ready) note = "You can write as soon as the bot is online.";
+  if (!isRunning(bot)) note = "Start the instance to use chat.";
+  else if (!allowed) note = "Read-only: an admin has to allow you Smart instances before you can write.";
+  else if (!smart) note = "Read-only: Connection instances cannot write. Change the type to Smart.";
+  else if (!ready) note = "You can write as soon as the instance is online.";
   text("chat-note", note);
 }
 
@@ -569,15 +640,12 @@ function updateVersionNote() {
   text("version-note", note);
 }
 
-function savedSettings(account) {
-  return botFor(account.id) || account.last_run;
-}
-
-function fillBotForm(account) {
-  state.formFor = account.id;
-  const saved = savedSettings(account);
-  $("start-host").value = saved ? saved.host : "";
-  $("start-port").value = saved ? saved.port : 25565;
+function fillBotForm(account, bot) {
+  const saved = bot || account.last_run;
+  // An account can be on a server only once, so do not suggest a used one.
+  const used = !bot && saved && botsFor(account.id).some((item) => serverOf(item) === serverOf(saved));
+  $("start-host").value = saved && !used ? saved.host : "";
+  $("start-port").value = saved && !used ? saved.port : 25565;
   $("start-low-health").value = saved ? saved.low_health_disconnect : DEFAULT_LOW_HEALTH;
   fillKinds(saved ? saved.kind : "CONNECTION");
   selectVersion(saved ? saved.mc_version : null);
@@ -598,7 +666,7 @@ function fillKinds(selected) {
 
 function formSettings() {
   return {
-    host: $("start-host").value.trim(),
+    host: $("start-host").value.trim().replace(/\.$/, "").toLowerCase(),
     port: Number($("start-port").value),
     kind: $("start-kind").value,
     mc_version: $("start-version").value || null,
@@ -610,9 +678,9 @@ function updateFormState() {
   const account = currentAccount();
   if (!account) return;
   const plan = state.me.plan;
-  const bot = botFor(account.id);
+  const bot = currentBot();
   const running = isRunning(bot);
-  const others = state.bots.filter((item) => item.account_id !== account.id);
+  const others = state.bots.filter((item) => item !== bot);
   const smartFree = plan.max_smart_bots - others.filter((item) => item.kind === "SMART").length;
 
   const kind = $("start-kind").value;
@@ -621,16 +689,19 @@ function updateFormState() {
   let kindNote = kind === "SMART"
     ? "Can write in chat, follow players and walk."
     : "Stays online and reads chat. Uses less memory.";
-  if (plan.max_smart_bots === 0) kindNote += " An admin has to allow you Smart bots.";
-  else if (smartFree <= 0) kindNote += ` All ${plan.max_smart_bots} of your Smart bots are in use.`;
+  if (plan.max_smart_bots === 0) kindNote += " An admin has to allow you Smart instances.";
+  else if (smartFree <= 0) kindNote += ` All ${plan.max_smart_bots} of your Smart instances are in use.`;
   text("kind-note", kindNote);
 
   const settings = formSettings();
   const changed = !running || Object.keys(settings).some((key) => settings[key] !== bot[key]);
   let blocked = "";
   if (account.reauth_required) blocked = "Sign in again before you start this account.";
-  else if (others.length >= plan.max_bots) blocked = `You already run ${plan.max_bots} bots, which is your limit.`;
-  else if (kind === "SMART" && smartFree <= 0) blocked = "No Smart bot is free.";
+  else if (others.length >= plan.max_bots) blocked = `You already run ${others.length} instances. Your limit is ${plan.max_bots}.`;
+  else if (kind === "SMART" && smartFree <= 0) blocked = "No Smart instance is free.";
+  else if (others.some((item) => item.account_id === account.id && serverOf(item) === serverOf(settings))) {
+    blocked = "This account already has an instance on that server.";
+  }
 
   const button = $("start-button");
   button.textContent = state.busy ? "Working…" : running ? "Save and reconnect" : "Start";
@@ -640,7 +711,7 @@ function updateFormState() {
   lowSave.classList.toggle("hidden",
     !running || settings.low_health_disconnect === bot.low_health_disconnect);
   lowSave.disabled = button.disabled;
-  text("start-note", blocked || (running && changed ? "The bot leaves the server for a moment and joins again." : ""));
+  text("start-note", blocked || (running && changed ? "The instance leaves the server for a moment and joins again." : ""));
 }
 
 async function withBusy(action) {
@@ -671,20 +742,31 @@ function startBot(event) {
   const account = currentAccount();
   if (!account) return;
   const settings = formSettings();
+  const old = currentBot();
   withBusy(async () => {
     // A bot keeps the settings it was started with, so changing them means
     // replacing it. A bot that left at low health also has to go first.
-    const old = botFor(account.id);
     if (old) await api(`/bots/${old.bot_id}`, { method: "DELETE" });
-    await api("/bots", {
-      method: "POST",
-      body: JSON.stringify({ account_id: account.id, ...settings }),
-    });
+    try {
+      const bot = await api("/bots", {
+        method: "POST",
+        body: JSON.stringify({ account_id: account.id, ...settings }),
+      });
+      await loadBots();
+      if (state.accountId === account.id) openInstance(account.id, bot.bot_id);
+    } catch (error) {
+      // Nothing runs with these settings now; leave them in the form.
+      if (state.accountId === account.id) {
+        state.keepForm = true;
+        openInstance(account.id, "new");
+      }
+      throw error;
+    }
   });
 }
 
 function stopBot() {
-  const bot = botFor(state.accountId);
+  const bot = currentBot();
   if (!bot) return;
   withBusy(() => api(`/bots/${bot.bot_id}`, { method: "DELETE" }));
 }
@@ -693,8 +775,7 @@ function removeAccount() {
   const account = currentAccount();
   if (!account || !confirm(`Remove ${account.mc_name}? Its stored sign-in is deleted.`)) return;
   withBusy(async () => {
-    const bot = botFor(account.id);
-    if (bot) await api(`/bots/${bot.bot_id}`, { method: "DELETE" });
+    for (const bot of botsFor(account.id)) await api(`/bots/${bot.bot_id}`, { method: "DELETE" });
     await api(`/accounts/${account.id}`, { method: "DELETE" });
     state.accountId = null;
     banner(`${account.mc_name} removed.`, "ok", true);
@@ -713,9 +794,21 @@ async function loadBots() {
 
 /* ---------- chat and commands ---------- */
 
-function chatLines(accountId) {
-  if (!state.chat.has(accountId)) state.chat.set(accountId, []);
-  return state.chat.get(accountId);
+/* Chat is kept per account and server, so it survives a reconnect. */
+function chatKey(accountId, server) {
+  return `${accountId}|${server}`;
+}
+
+function currentChatKey() {
+  const account = currentAccount();
+  if (!account) return "";
+  const settings = currentBot() || (botsFor(account.id).length === 0 ? account.last_run : null);
+  return settings ? chatKey(account.id, serverOf(settings)) : "";
+}
+
+function chatLines(key) {
+  if (!state.chat.has(key)) state.chat.set(key, []);
+  return state.chat.get(key);
 }
 
 function chatRow(line) {
@@ -737,7 +830,8 @@ function chatRow(line) {
 
 function renderChat() {
   const log = $("chat-log");
-  const lines = chatLines(state.accountId);
+  const key = currentChatKey();
+  const lines = key ? chatLines(key) : [];
   if (lines.length === 0) {
     const empty = document.createElement("p");
     empty.className = "empty";
@@ -749,12 +843,12 @@ function renderChat() {
   log.scrollTop = log.scrollHeight;
 }
 
-function addChat(accountId, line) {
-  const lines = chatLines(accountId);
+function addChat(key, line) {
+  const lines = chatLines(key);
   if (line.id && lines.some((item) => item.id === line.id)) return;
   lines.push(line);
   if (lines.length > CHAT_LIMIT) lines.shift();
-  if (accountId !== state.accountId) return;
+  if (key !== currentChatKey()) return;
 
   const log = $("chat-log");
   if (lines.length === 1) {
@@ -775,17 +869,20 @@ async function loadChat(accountId) {
   } catch {
     return; // live chat still works without the history
   }
-  const lines = chatLines(accountId);
-  const known = new Set(lines.map((line) => line.id));
-  const missing = history.filter((line) => !known.has(line.id));
-  if (missing.length === 0) return;
-  const merged = [...lines, ...missing].sort((a, b) => (a.id || 0) - (b.id || 0)).slice(-CHAT_LIMIT);
-  state.chat.set(accountId, merged);
-  if (accountId === state.accountId) renderChat();
+  for (const server of new Set(history.map((line) => line.server))) {
+    const key = chatKey(accountId, server);
+    const lines = chatLines(key);
+    const known = new Set(lines.map((line) => line.id));
+    const missing = history.filter((line) => line.server === server && !known.has(line.id));
+    if (missing.length === 0) continue;
+    const merged = [...lines, ...missing].sort((a, b) => (a.id || 0) - (b.id || 0)).slice(-CHAT_LIMIT);
+    state.chat.set(key, merged);
+    if (key === currentChatKey()) renderChat();
+  }
 }
 
 async function sendCommand(payload) {
-  const bot = botFor(state.accountId);
+  const bot = currentBot();
   if (!bot) return false;
   try {
     await api(`/bots/${bot.bot_id}/commands`, { method: "POST", body: JSON.stringify(payload) });
@@ -810,31 +907,27 @@ async function sendChat(event) {
 
 const FLOW_BASE = "/auth/microsoft/";
 
-async function startMicrosoftFlow(mode) {
+async function startMicrosoftFlow() {
   clearBanner();
   try {
     const flow = await api("/auth/microsoft/start", {
       method: "POST",
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode: "link" }),
     });
     if (flow.authorization_url) {
       window.location.assign(flow.authorization_url);
       return;
     }
-    openFlow(
-      flow,
-      mode === "login" ? "microsoft-login" : "microsoft-link",
-      mode === "login" ? "Sign in with Microsoft" : "Link a Minecraft account",
-    );
+    openFlow(flow);
   } catch (error) {
     banner(error.message);
   }
 }
 
-function openFlow(flow, kind, title) {
-  state.flow = { ...flow, id: flow.flow_id, kind };
+function openFlow(flow) {
+  state.flow = { ...flow, id: flow.flow_id };
   stopFlowTimer();
-  text("modal-title", title || "Link a Minecraft account");
+  text("modal-title", "Link a Minecraft account");
   show("modal");
   renderFlow(state.flow);
   if (flow.status === "starting" || flow.status === "pending") {
@@ -849,9 +942,7 @@ function stopFlowTimer() {
 
 function renderFlow(flow) {
   const status = flow.status;
-  if (status === "complete" && flow.kind === "microsoft-login") {
-    text("flow-status", "Signed in.");
-  } else if (status === "complete") {
+  if (status === "complete") {
     text("flow-status", "Account linked.");
   } else if (status === "error") {
     text("flow-status", "Sign-in failed.");
@@ -883,18 +974,8 @@ function renderFlow(flow) {
 
 async function finishFlow(flow) {
   closeFlow(false);
-  if (flow.kind === "microsoft-login") {
-    await enterApp();
-    return;
-  }
   await loadMe();
-  openNewestAccount();
-}
-
-function openNewestAccount() {
-  const newest = state.accounts.reduce(
-    (best, account) => (!best || account.created_at >= best.created_at ? account : best), null);
-  if (newest) location.hash = `#/account/${newest.id}`;
+  if (flow.account_id) location.hash = `#/account/${flow.account_id}`;
 }
 
 async function pollFlow() {
@@ -908,6 +989,7 @@ async function pollFlow() {
       auth_mode: result.auth_mode || current.auth_mode,
       status: result.status,
       error: result.error,
+      account_id: result.account_id,
     };
     state.flow = merged;
     renderFlow(merged);
@@ -981,40 +1063,17 @@ function renderAdmin() {
   $("admin-stats").replaceChildren(
     adminFact("Users", `${users.active} active, ${users.invited} invited, ${users.disabled} disabled`),
     adminFact("Minecraft accounts", data.stats.accounts),
-    adminFact("Running bots", data.stats.bots.running),
+    adminFact("Running instances", data.stats.bots.running),
     adminFact("Bot server", data.bot_server.connected ? "Connected" : "Offline"),
     adminFact("Minecraft versions", (data.bot_server.mc_versions || []).join(", ") || "None"),
     adminFact("Uptime", `${Math.floor(data.uptime_s / 3600)} h ${Math.floor((data.uptime_s % 3600) / 60)} min`),
   );
 
-  fillPresetSelect($("admin-create-preset"), data.presets, $("admin-create-preset").value || "starter");
-
-  $("admin-bots-empty").classList.toggle("hidden", data.bots.length > 0);
-  $("admin-bots-table").classList.toggle("hidden", data.bots.length === 0);
-  const botsBody = $("admin-bots-body");
-  botsBody.replaceChildren();
-  for (const bot of data.bots) {
-    const row = document.createElement("tr");
-    const cells = [
-      bot.mc_name || bot.account_id,
-      bot.owner_email || bot.owner_name || "—",
-      `${bot.host}:${bot.port}`,
-      kindLabel(bot.kind),
-      bot.mc_version || "—",
-      bot.state,
-      bot.health === null || bot.health === undefined ? "—" : Number(bot.health).toFixed(1),
-      bot.low_health_disconnect > 0 ? bot.low_health_disconnect : "off",
-      bot.error || "",
-    ];
-    for (const [index, value] of cells.entries()) {
-      const cell = document.createElement("td");
-      cell.textContent = value;
-      if (index === 0) cell.title = bot.bot_id;
-      if (index === 5) cell.className = "state state-" + bot.state;
-      row.append(cell);
-    }
-    botsBody.append(row);
-  }
+  const registration = data.registration;
+  $("registration-enabled").checked = registration.enabled;
+  $("registration-accounts").value = registration.max_accounts;
+  $("registration-bots").value = registration.max_bots;
+  $("registration-smart").value = registration.max_smart_bots;
 
   const usersBody = $("admin-users-body");
   usersBody.replaceChildren();
@@ -1025,9 +1084,6 @@ function renderAdmin() {
     const identity = document.createElement("td");
     const strong = document.createElement("strong");
     strong.textContent = user.display_name;
-    const email = document.createElement("div");
-    email.className = "muted mono";
-    email.textContent = user.email || user.id;
     const seen = document.createElement("div");
     seen.className = "muted small";
     const createdText = new Date(user.created_at * 1000).toLocaleDateString();
@@ -1035,7 +1091,7 @@ function renderAdmin() {
       ? new Date(user.last_login_at * 1000).toLocaleString()
       : "never";
     seen.textContent = `joined ${createdText} · last login ${loginText}`;
-    identity.append(strong, email, seen);
+    identity.append(strong, seen);
 
     const statusCell = document.createElement("td");
     const chip = document.createElement("span");
@@ -1046,26 +1102,13 @@ function renderAdmin() {
     chip.textContent = statusLabel;
     statusCell.append(chip);
 
-    const presetCell = document.createElement("td");
-    const preset = document.createElement("select");
-    fillPresetSelect(preset, data.presets, user.quota_preset);
-    for (const option of preset.options) option.textContent = option.textContent.replace(/ \(.*/, "");
-    presetCell.append(preset);
-
     const limitsCell = document.createElement("td");
     const limits = document.createElement("div");
     limits.className = "limit-inputs";
     const limitInputs = {};
-    preset.addEventListener("change", () => {
-      const chosen = (data.presets || []).find((item) => item.slug === preset.value);
-      if (!chosen) return;
-      limitInputs.max_accounts.value = String(chosen.max_accounts);
-      limitInputs.max_bots.value = String(chosen.max_bots);
-      limitInputs.max_smart_bots.value = String(chosen.max_smart_bots);
-    });
     for (const [key, label, value] of [
       ["max_accounts", "Accounts", user.max_accounts],
-      ["max_bots", "Bots", user.max_bots],
+      ["max_bots", "Instances", user.max_bots],
       ["max_smart_bots", "Smart", user.max_smart_bots],
     ]) {
       const input = document.createElement("input");
@@ -1103,7 +1146,6 @@ function renderAdmin() {
     save.textContent = "Save";
     save.onclick = async () => {
       const payload = {};
-      if (preset.value !== user.quota_preset) payload.quota_preset = preset.value;
       for (const key of ["max_accounts", "max_bots", "max_smart_bots"]) {
         const value = Number(limitInputs[key].value);
         if (!Number.isInteger(value) || value < 0) {
@@ -1146,10 +1188,10 @@ function renderAdmin() {
       toggle.className = "danger";
       toggle.disabled = user.id === state.me.id;
       toggle.onclick = async () => {
-        if (!confirm(`Disable ${user.display_name}? Their sessions end and their bots stop.`)) return;
+        if (!confirm(`Disable ${user.display_name}? Their sessions end and their instances stop.`)) return;
         try {
           const result = await api(`/admin/users/${user.id}/disable`, { method: "POST" });
-          banner(`${user.display_name} disabled. ${result.bots_stopped} bots stopped.`, "ok", true);
+          banner(`${user.display_name} disabled. ${result.bots_stopped} instances stopped.`, "ok", true);
           await loadAdmin();
         } catch (error) {
           banner(error.message);
@@ -1163,6 +1205,9 @@ function renderAdmin() {
       reset.type = "button";
       reset.textContent = user.has_password ? "Reset password" : "Set password link";
       reset.onclick = async () => {
+        if (!confirm(`Create a password link for ${user.display_name}? When it is used, their linked `
+          + "Minecraft accounts are removed and they have to link them again. This keeps those "
+          + "accounts private from everyone else, admins included.")) return;
         try {
           const result = await api(`/admin/users/${user.id}/reset-password`, { method: "POST" });
           showAdminLink(result.purpose, result.url, result.expires_at, user.display_name);
@@ -1210,7 +1255,7 @@ function renderAdmin() {
     }
 
     actions.append(actionBox);
-    row.append(identity, statusCell, presetCell, limitsCell, adminCell, usageCell, actions);
+    row.append(identity, statusCell, limitsCell, adminCell, usageCell, actions);
     usersBody.append(row);
   }
 
@@ -1263,9 +1308,8 @@ function connectEvents() {
     const bot = state.bots.find((item) => item.bot_id === message.bot_id);
 
     if (message.type === "event.chat") {
-      const accountId = data.account_id || (bot && bot.account_id);
-      if (accountId) {
-        addChat(accountId, {
+      if (data.account_id && data.server) {
+        addChat(chatKey(data.account_id, data.server), {
           id: data.id,
           at: data.at || Date.now() / 1000,
           sender: String(data.sender || ""),
@@ -1332,9 +1376,8 @@ function bindForms() {
 
   onSubmit("setup-form", async () => {
     await post("/auth/setup", {
-      email: $("setup-email").value,
+      username: $("setup-username").value,
       password: $("setup-password").value,
-      display_name: $("setup-name").value || null,
       setup_token: $("setup-token").value,
     });
     $("setup-form").reset();
@@ -1343,7 +1386,7 @@ function bindForms() {
   });
   onSubmit("login-form", async () => {
     await post("/auth/login", {
-      email: $("login-email").value,
+      username: $("login-username").value,
       password: $("login-password").value,
     });
     $("login-form").reset();
@@ -1351,9 +1394,8 @@ function bindForms() {
   });
   onSubmit("register-form", async () => {
     await post("/auth/register", {
-      email: $("register-email").value,
+      username: $("register-username").value,
       password: $("register-password").value,
-      display_name: $("register-name").value || null,
     });
     $("register-form").reset();
     await enterApp();
@@ -1361,7 +1403,7 @@ function bindForms() {
   onSubmit("demo-login-form", async () => {
     await post("/auth/demo", {
       username: $("demo-username").value,
-      preset: $("demo-preset").value,
+      ...readLimits("demo"),
       is_admin: $("demo-admin").checked,
     });
     await enterApp();
@@ -1374,9 +1416,9 @@ function bindForms() {
     showForm("login");
     showAuth();
   };
-  $("microsoft-login-button").onclick = () => startMicrosoftFlow("login");
 
-  $("add-account").onclick = () => startMicrosoftFlow("link");
+  $("add-account").onclick = startMicrosoftFlow;
+  $("relink-account").onclick = startMicrosoftFlow;
   onSubmit("demo-account-form", async () => {
     const account = await post("/accounts/demo", { name: $("demo-account-name").value });
     await loadMe();
@@ -1437,41 +1479,29 @@ function bindForms() {
       banner(ok ? "Link copied." : "Copy failed. Select the link and copy it manually.", ok ? "ok" : "error", Boolean(ok));
     }
   };
+  onSubmit("admin-registration-form", async () => {
+    await post("/admin/registration", {
+      enabled: $("registration-enabled").checked,
+      ...readLimits("registration"),
+    });
+    banner("Registration settings saved.", "ok", true);
+    await Promise.all([loadAdmin(), loadHealth()]);
+  });
   $("admin-create-form").onsubmit = async (event) => {
     event.preventDefault();
     clearBanner();
     const payload = {
-      email: $("admin-create-email").value,
-      display_name: $("admin-create-name").value || null,
-      quota_preset: $("admin-create-preset").value,
+      username: $("admin-create-username").value,
+      ...readLimits("admin-create"),
       is_admin: $("admin-create-admin").checked,
     };
-    for (const [key, id] of [
-      ["max_accounts", "admin-create-accounts"],
-      ["max_bots", "admin-create-bots"],
-      ["max_smart_bots", "admin-create-smart"],
-    ]) {
-      const raw = $(id).value.trim();
-      if (raw === "") continue;
-      const value = Number(raw);
-      if (!Number.isInteger(value) || value < 0) {
-        banner("Limits must be whole numbers of 0 or more.");
-        return;
-      }
-      payload[key] = value;
-    }
     const button = event.target.querySelector("button[type=submit]");
     button.disabled = true;
     try {
       const result = await api("/admin/users", { method: "POST", body: JSON.stringify(payload) });
       showAdminLink(result.purpose, result.url, result.expires_at, result.user.display_name);
       banner(`${result.user.display_name} created. The invite link is below the form.`, "ok", true);
-      $("admin-create-email").value = "";
-      $("admin-create-name").value = "";
-      $("admin-create-accounts").value = "";
-      $("admin-create-bots").value = "";
-      $("admin-create-smart").value = "";
-      $("admin-create-admin").checked = false;
+      $("admin-create-form").reset();
       await loadAdmin();
     } catch (error) {
       banner(error.message);
@@ -1534,44 +1564,27 @@ async function handleMicrosoftReturn() {
 
   let flow;
   try {
+    await enterApp();
     flow = await api(`/auth/microsoft/${encodeURIComponent(flowId)}`);
   } catch (error) {
-    banner(error.message || "Could not complete the Microsoft sign-in.");
-    return false;
-  }
-
-  if (flow.status === "complete") {
-    if (flow.mode === "login") {
-      try {
-        await enterApp();
-      } catch (error) {
-        if (error.status === 401) {
-          showAuth();
-          banner("This sign-in link was already used or expired. Sign in again.");
-        } else {
-          banner(error.message);
-        }
-        return true;
-      }
-      banner("Signed in.", "ok", true);
-      return true;
-    }
-    try {
-      await enterApp();
-      banner("Minecraft account linked.", "ok", true);
-    } catch (error) {
-      if (error.status === 401) {
-        showAuth();
-        banner("Sign in again to finish linking your Minecraft account.");
-      } else {
-        banner(error.message);
-      }
+    if (error.status === 401) {
+      showAuth();
+      banner("Sign in, then link your Minecraft account again.");
+    } else {
+      banner(error.message || "Could not complete the Microsoft sign-in.");
     }
     return true;
   }
-
-  banner(flow.error || "Microsoft sign-in failed. Start again.");
-  return false;
+  if (flow.status === "complete") {
+    if (flow.account_id) {
+      history.replaceState(null, "", `#/account/${flow.account_id}`);
+      route();
+    }
+    banner("Minecraft account linked.", "ok", true);
+  } else {
+    banner(flow.error || "Microsoft sign-in failed. Start again.");
+  }
+  return true;
 }
 
 async function enterApp() {

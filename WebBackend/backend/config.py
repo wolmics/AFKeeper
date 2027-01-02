@@ -13,8 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import plans
-
 # Botcraft's public client id; the same value Minecraft's launcher uses. It is
 # only accepted for the legacy private device-code fallback behind an explicit
 # warning flag.
@@ -84,9 +82,8 @@ class Config:
     db_path: str = "data/backend.db"
 
     encryption_key: bytes = b""
-    # Microsoft website sign-in is opt-in. Local email + password is the default.
-    microsoft_signin: bool = False
-    # Approved Microsoft app for browser Authorization Code + PKCE sign-in.
+    # Approved Microsoft app that users link their Minecraft accounts with
+    # (browser Authorization Code + PKCE). It is never a website login.
     ms_client_id: str = ""
     ms_client_secret: str = ""
     ms_tenant: str = "consumers"
@@ -125,12 +122,13 @@ class Config:
     supervisor_interval_s: int = 60
     auth_start_rate_limit: int = 30
     password_change_rate_limit: int = 10
+    # Failed logins per user name and address in 10 minutes.
+    login_failure_limit: int = 10
 
-    default_preset: str = "starter"
     invite_ttl_hours: int = 24
+    # Starting value; an admin can change it in the admin panel.
     registration_enabled: bool = False
     password_min_length: int = 10
-    admin_emails: tuple[str, ...] = field(default_factory=tuple)
     admin_setup_token: str = ""
 
     serve_web: bool = True
@@ -211,7 +209,6 @@ def load_config() -> Config:
         session_ttl_days=_int("SESSION_TTL_DAYS", 30),
         db_path=db_path,
         encryption_key=parse_encryption_key(raw_key),
-        microsoft_signin=_bool("MICROSOFT_SIGNIN", False),
         ms_client_id=os.environ.get("MS_CLIENT_ID", "").strip(),
         ms_client_secret=os.environ.get("MS_CLIENT_SECRET", "").strip(),
         ms_tenant=os.environ.get("MS_TENANT", "consumers").strip() or "consumers",
@@ -242,15 +239,10 @@ def load_config() -> Config:
         supervisor_interval_s=_int("SUPERVISOR_INTERVAL_S", 60),
         auth_start_rate_limit=_int("AUTH_START_RATE_LIMIT", 30),
         password_change_rate_limit=_int("PASSWORD_CHANGE_RATE_LIMIT", 10),
-        default_preset=os.environ.get("DEFAULT_PRESET", plans.DEFAULT_PRESET).strip().lower(),
+        login_failure_limit=_int("LOGIN_FAILURE_LIMIT", 10),
         invite_ttl_hours=_int("INVITE_TTL_HOURS", 24),
         registration_enabled=_bool("REGISTRATION_ENABLED", False),
         password_min_length=_int("PASSWORD_MIN_LENGTH", 10),
-        admin_emails=tuple(
-            part.strip().lower()
-            for part in os.environ.get("ADMIN_EMAILS", "").split(",")
-            if part.strip()
-        ),
         admin_setup_token=os.environ.get("ADMIN_SETUP_TOKEN", "").strip(),
         serve_web=serve_web,
         demo_mode=demo_mode,
@@ -298,14 +290,12 @@ def validate(config: Config) -> None:
                 "be loopback (http://127.0.0.1:8000 or http://localhost:8000)"
             )
 
-    if config.default_preset not in plans.PRESETS:
-        raise ConfigError(
-            "DEFAULT_PRESET must be one of: " + ", ".join(plans.PRESETS)
-        )
     if not 1 <= config.invite_ttl_hours <= 168:
         raise ConfigError("INVITE_TTL_HOURS must be between 1 and 168")
     if config.password_min_length < 8:
         raise ConfigError("PASSWORD_MIN_LENGTH must be at least 8")
+    if config.login_failure_limit < 1:
+        raise ConfigError("LOGIN_FAILURE_LIMIT must be at least 1")
     if config.password_change_rate_limit < 1:
         raise ConfigError("PASSWORD_CHANGE_RATE_LIMIT must be at least 1")
 
@@ -352,11 +342,6 @@ def validate(config: Config) -> None:
             "deployment, or for private self-hosting set "
             "MS_ALLOW_BOTCRAFT_CLIENT_ID=true to accept the legacy Botcraft app and "
             "device-code sign-in."
-        )
-    if config.microsoft_signin and not config.microsoft_configured:
-        raise ConfigError(
-            "MICROSOFT_SIGNIN=true needs MS_CLIENT_ID for an approved Microsoft app "
-            "(or MS_ALLOW_BOTCRAFT_CLIENT_ID=true for the private legacy fallback)."
         )
     if config.ms_client_secret and not config.ms_client_id:
         raise ConfigError("MS_CLIENT_SECRET needs MS_CLIENT_ID")

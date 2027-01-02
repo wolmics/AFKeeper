@@ -25,7 +25,7 @@ from backend.microsoft import (  # noqa: E402
 )
 
 ORIGIN = {"Origin": "http://frontend.test"}
-ADMIN_EMAIL = "admin@example.com"
+ADMIN_NAME = "admin"
 ADMIN_PASSWORD = "correct horse battery staple"
 SETUP_TOKEN = "test-setup-token"
 USER_PASSWORD = "player-password-123"
@@ -182,8 +182,13 @@ def fake_botserver() -> FakeBotServer:
     return FakeBotServer()
 
 
+def generous_registration(monkeypatch) -> None:
+    """Let people who register in a test have as much as an admin."""
+    monkeypatch.setattr(plans, "DEFAULT_LIMITS", plans.ADMIN_LIMITS)
+
+
 @pytest.fixture
-def app(tmp_path, fake_microsoft, fake_botserver):
+def app(monkeypatch, tmp_path, fake_microsoft, fake_botserver):
     config = Config(
         env="test",
         public_url="http://testserver",
@@ -197,14 +202,12 @@ def app(tmp_path, fake_microsoft, fake_botserver):
         auth_start_rate_limit=10_000,
         password_change_rate_limit=10_000,
         supervisor_interval_s=3600,
-        microsoft_signin=True,
         ms_client_id="test-client-id",
         ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
         registration_enabled=True,
-        default_preset="full",
-        admin_emails=(ADMIN_EMAIL,),
         admin_setup_token=SETUP_TOKEN,
     )
+    generous_registration(monkeypatch)
     return create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
 
 
@@ -214,10 +217,15 @@ def client(app):
         yield test_client
 
 
-def start_microsoft(client: TestClient, mode: str = "login", identity: str | None = None) -> dict:
-    """Start a Microsoft flow; `identity` picks who signs in with the code."""
+def start_microsoft(client: TestClient, mode: str = "link", identity: str | None = None) -> dict:
+    """Start linking; `identity` picks who signs in at Microsoft.
+
+    Signs in a website user first when the browser has none.
+    """
     if identity is not None:
         client.app.state.microsoft.identity = identity
+        if client.get("/api/me").status_code == 401:
+            sign_up(client, identity)
     start = client.post("/api/auth/microsoft/start", json={"mode": mode})
     assert start.status_code == 200, start.text
     return start.json()
@@ -254,9 +262,19 @@ def complete_microsoft(
     return done.json()
 
 
+def sign_up(client: TestClient, code: str) -> None:
+    """Sign in the website user of a test identity, registering it first."""
+    payload = {"username": f"{code}", "password": USER_PASSWORD}
+    response = client.post("/api/auth/register", json=payload)
+    if response.status_code == 409:
+        response = client.post("/api/auth/login", json=payload)
+    assert response.status_code == 200, response.text
+
+
 def login(client: TestClient, code: str) -> dict:
-    """Run start + callback/poll like the browser would; returns the completed flow."""
-    flow = start_microsoft(client, "login", code)
+    """Sign in and link a Minecraft account like the browser would."""
+    sign_up(client, code)
+    flow = start_microsoft(client, identity=code)
     done = complete_microsoft(client, flow, code)
     assert done["status"] == "complete", done
     return done
@@ -264,17 +282,15 @@ def login(client: TestClient, code: str) -> dict:
 
 def setup_admin(
     client: TestClient,
-    email: str = ADMIN_EMAIL,
+    username: str = ADMIN_NAME,
     password: str = ADMIN_PASSWORD,
     setup_token: str = SETUP_TOKEN,
-    display_name: str = "Admin",
-) -> dict:
+    ) -> dict:
     response = client.post(
         "/api/auth/setup",
         json={
-            "email": email,
+            "username": username,
             "password": password,
-            "display_name": display_name,
             "setup_token": setup_token,
         },
         headers=ORIGIN,
@@ -284,21 +300,21 @@ def setup_admin(
 
 
 def sign_in(
-    client: TestClient, email: str = ADMIN_EMAIL, password: str = ADMIN_PASSWORD
+    client: TestClient, username: str = ADMIN_NAME, password: str = ADMIN_PASSWORD
 ) -> dict:
     response = client.post(
         "/api/auth/login",
-        json={"email": email, "password": password},
+        json={"username": username, "password": password},
         headers=ORIGIN,
     )
     assert response.status_code == 200, response.text
     return response.json()
 
 
-def create_invited(client: TestClient, email: str, **fields) -> dict:
+def create_invited(client: TestClient, username: str, **fields) -> dict:
     response = client.post(
         "/api/admin/users",
-        json={"email": email, **fields},
+        json={"username": username, "max_accounts": 3, "max_bots": 3, "max_smart_bots": 0, **fields},
         headers=ORIGIN,
     )
     assert response.status_code == 201, response.text

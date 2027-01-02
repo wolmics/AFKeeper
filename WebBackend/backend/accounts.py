@@ -17,7 +17,6 @@ import secrets
 import sqlite3
 from dataclasses import dataclass
 
-from . import plans
 from .db import Database, now
 from .errors import Conflict, Forbidden, NotFound, ReauthRequired, ServiceError
 from .microsoft import InvalidGrant, MicrosoftAuth, MsaToken
@@ -190,75 +189,6 @@ def _insert_account(
     )
 
 
-async def complete_login(
-    db: Database, box: SecretBox, ms: MicrosoftAuth, msa: MsaToken,
-    *, default_preset: str = plans.DEFAULT_PRESET,
-) -> tuple[str, str, bool]:
-    """Finish a device-code sign-in. Returns (user_id, account_id, user_created)."""
-    profile = await ms.minecraft_profile(msa.access_token)
-
-    with db.connect() as connection:
-        existing = connection.execute(
-            "SELECT * FROM accounts WHERE mc_uuid = ?", (profile.uuid,)
-        ).fetchone()
-        if existing is not None:
-            owner = connection.execute(
-                "SELECT status FROM users WHERE id = ?", (existing["user_id"],)
-            ).fetchone()
-            if owner is None or owner["status"] != "active":
-                raise Forbidden("this account is disabled; contact an admin")
-            # Same Minecraft account signing in again: reuse the user and
-            # refresh the stored secrets instead of creating a duplicate.
-            _store_tokens(
-                connection,
-                box,
-                existing["id"],
-                refresh_token=msa.refresh_token or None,
-                mc_token=profile.mc_token,
-                mc_expires_in=profile.expires_in,
-                profile_uuid=profile.uuid,
-                profile_name=profile.name,
-                token_source=msa.source,
-            )
-            connection.execute(
-                "UPDATE users SET last_login_at = ? WHERE id = ?",
-                (now(), existing["user_id"]),
-            )
-            return existing["user_id"], existing["id"], False
-
-        preset = plans.PRESETS.get(default_preset) or plans.PRESETS[plans.DEFAULT_PRESET]
-        user_id = "usr_" + secrets.token_hex(12)
-        account_id = "acc_" + secrets.token_hex(12)
-        connection.execute(
-            "INSERT INTO users(id, display_name, status, quota_preset, max_accounts, "
-            "max_bots, max_smart_bots, is_admin, created_at, last_login_at) "
-            "VALUES (?, ?, 'active', ?, ?, ?, ?, 0, ?, ?)",
-            (
-                user_id,
-                profile.name,
-                preset.slug,
-                preset.max_accounts,
-                preset.max_bots,
-                preset.max_smart_bots,
-                now(),
-                now(),
-            ),
-        )
-        _insert_account(
-            connection,
-            box,
-            account_id=account_id,
-            user_id=user_id,
-            mc_uuid=profile.uuid,
-            mc_name=profile.name,
-            refresh_token=msa.refresh_token,
-            token_source=msa.source,
-            mc_token=profile.mc_token,
-            mc_expires_in=profile.expires_in,
-        )
-        return user_id, account_id, True
-
-
 async def complete_link(
     db: Database,
     box: SecretBox,
@@ -412,14 +342,15 @@ async def ensure_mc_token(
 
 def delete_account(db: Database, user_id: str, account_id: str) -> None:
     with db.connect() as connection:
+        owned = connection.execute(
+            "SELECT 1 FROM accounts WHERE id = ? AND user_id = ?", (account_id, user_id)
+        ).fetchone()
+        if owned is None:
+            raise NotFound("account not found")
         active = connection.execute(
             "SELECT COUNT(*) AS count FROM bots WHERE account_id = ? AND stopped_at IS NULL",
             (account_id,),
         ).fetchone()
         if int(active["count"]) > 0:
-            raise Conflict("stop the bots using this account before removing it")
-        cursor = connection.execute(
-            "DELETE FROM accounts WHERE id = ? AND user_id = ?", (account_id, user_id)
-        )
-        if cursor.rowcount == 0:
-            raise NotFound("account not found")
+            raise Conflict("stop the instances of this account before removing it")
+        connection.execute("DELETE FROM accounts WHERE id = ?", (account_id,))

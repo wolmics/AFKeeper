@@ -2,7 +2,7 @@
 
 | Piece | Config | Needs |
 |---|---|---|
-| `BotServer` (C++) | flags below, started by `run-test.bat live` | built exe, Minecraft account |
+| `BotServer` (C++) | started on demand by `run-test.bat live` | builds in `workers/`, Minecraft account |
 | `WebBackend` (website) | [`test.env`](test.env) | Python packages |
 | Website | served by the backend at `/` | nothing else |
 
@@ -20,13 +20,8 @@ python -m pip install -r requirements-dev.txt
 ```
 
 `requirements-dev.txt` installs the pinned runtime lock plus pytest. Demo mode
-needs no BotServer, Minecraft account or Microsoft app. Live mode needs
-`BotServer` built (`..\BotServer\build\bin\Release\BotServer.exe`).
-Microsoft sign-in and account linking run in WebBackend. `test.env` uses the
-private legacy fallback (Botcraft's public app ID + device code) behind
-`MS_ALLOW_BOTCRAFT_CLIENT_ID=true`. For an approved app, set `MS_CLIENT_ID`
-(and `MS_REDIRECT_URI` if needed) and remove the legacy flag; browser PKCE is
-used. Pytest runs offline with a fake Microsoft client.
+needs no BotServer, Minecraft account or Microsoft app. Live mode is described
+in section 4. Pytest runs offline with a fake Microsoft client.
 
 ## 1. Automated tests (offline, ~20 s)
 
@@ -51,26 +46,26 @@ rem api docs: http://127.0.0.1:8000/api/docs
 Leave it running and open the **exact** URL `http://127.0.0.1:8000/`
 (`localhost` is a different origin and writes get rejected).
 
-`test.env` uses an easy local setup token: `ADMIN_SETUP_TOKEN=test-setup-token`
-and `ADMIN_EMAILS=admin@example.com`. Delete `data\test.db` before starting if
+`test.env` uses an easy local setup token: `ADMIN_SETUP_TOKEN=test-setup-token`.
+Delete `data\test.db` before starting if
 you want a clean first run. Checklist:
 
 1. After signing in, the top bar says **Demo mode**.
 2. **First admin:** on a fresh database the page shows **Create the first
-   admin**. Enter `admin@example.com`, a 10+ character password and
-   `test-setup-token`. You are signed in as admin with the Full preset
-   (20 accounts, 10 bots, 10 Smart) and the **Admin** link appears.
-3. **Admin → Create user:** create `player@example.com` with the Starter preset
-   and empty limits. Copy the one-time invite link below the form (or use the
+   admin**. Enter a user name such as `admin`, a 10+ character password and
+   `test-setup-token`. You are signed in as admin with
+   20 accounts, 10 instances and 10 Smart, and the **Admin** link appears.
+3. **Admin → Create user:** create `player` with the limits 3 / 3 / 0. All three
+   are required, and `Player` is refused because the name is taken. Copy the one-time invite link below the form (or use the
    Copy link button). Open it in a private window: the page asks for a password
-   and signs the user in. **Settings** shows `0 of 3` accounts, `0 of 3` bots
-   and `0 of 0` Smart bots.
-4. As the Starter user, use **Add account → Create simulated account** (no
+   and signs the user in. **Settings** shows `0 of 3` accounts, `0 of 3`
+   instances and `0 of 0` Smart instances.
+4. As this user, use **Add account → Create simulated account** (no
    Microsoft sign-in is involved in demo mode). The account's own panel opens.
    Enter a server, leave **Low health** at 6 and press **Start**. The panel
    shows `Online` and `Leaves at 6 health`. The chat input is off and says why.
-5. The Smart bot type is disabled for this user. As the admin, edit the user in **Admin → Users**: change
-   the preset to Standard and press **Save**. The limits become 10 / 6 / 2.
+5. The Smart bot type is disabled for this user. As the admin, edit the user in **Admin → Users**: set
+   the limits to 10 / 6 / 2 and press **Save**.
 6. Reload the user window, add more simulated accounts and start Smart bots.
    Two start; with two running, the Smart type is disabled in the other panels
    and the server rejects a third with 409. Type `hello` in a Smart bot's chat
@@ -78,16 +73,17 @@ you want a clean first run. Checklist:
    player, then press **Stop moving**: `(following)` clears. Change **Low
    health** while the bot runs: **Save and reconnect** restarts the bot with
    the new value and the chat stays.
-7. **Custom limits and errors:** as admin, set Max bots to 4 and Max Smart to 5
+   Press **New instance** on an account and start it on a second server: both run
+   and each has its own chat. The same server again is refused.
+7. **Limit errors:** as admin, set Max bots to 4 and Max Smart to 5
    and press Save: the server answers `max_smart_bots cannot be higher than
-   max_bots`. Set them to 4 / 3 and Save: the user keeps the Standard preset
-   name with custom limits. Lower the preset to Starter while the user still
+   max_bots`. Set the limits to 3 / 3 / 0 and Save while the user still
    runs Smart bots: the running bots stay up, but the user can no longer send
    commands or start a new Smart bot.
 8. **Invite, reset, disable, sessions:** as admin, press **New invite** on an
    invited user: the old link stops working. Press **Reset password** on an
    active user: open the link in a private window, set a new password; the old
-   password fails and old sessions are signed out. Press **Disable** on a user
+   password fails, the linked accounts are gone and old sessions are signed out. Press **Disable** on a user
    with a running bot: the bot stops, the user's session ends and login says
    the account is disabled. Press **Enable**: login works again. Press **Sign
    out sessions**: the user's saved session stops working.
@@ -96,20 +92,19 @@ you want a clean first run. Checklist:
    **Admin → Audit log** lists create/update/disable/enable/invite/reset
    entries without any password or link token text. Use **Settings → Change
    password** to change your own password.
-   Also select another preset in a user row: the limit boxes fill with that
-   preset's numbers (3 / 3 / 0, 10 / 6 / 2 or 20 / 10 / 10).
 10. Confirm the admin page does not reload on the 5 s timer: edit a limit field,
     wait 6 seconds, the edit is still there. **Refresh** reloads the data.
 11. **Demo login:** log out and use **Demo sign-in** below the login
-    form: pick limits and tick **Admin** to open the admin page, or pick
-    Starter without admin to see the read-only chat note. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
-    so the **Create an account** link is visible; new accounts get Starter and
-    are never admin. With `REGISTRATION_ENABLED=false` the link is hidden.
+    form: pick limits and tick **Admin** to open the admin page, or set
+    Smart to 0 without admin to see the read-only chat note. `test.env` also enables public sign-up (`REGISTRATION_ENABLED=true`)
+    so the **Create an account** link is visible; new accounts get 3 / 3 / 0 and
+    are never admin. Change the limits in **Admin → Registration**, register again
+    and check them in Settings. Close registration there: the link disappears.
 12. **Settings → Change password** (password accounts only): try a wrong
     current password (error banner), then the right one with a new 10+ char
     password. Expect a success message, cleared fields, and the browser still
     signed in. Log out: the old password must fail and the new one must work.
-    Demo and Microsoft accounts show a notice instead of the form.
+    Demo users see a notice instead of the form.
 
 ### Scripted API check
 
@@ -120,15 +115,14 @@ cd WebBackend
 smoke-test.bat
 ```
 
-It signs in a demo user with the Full preset, creates an account and a SMART
+It signs in a demo user with the default limits, creates an account and a SMART
 bot, sends `say`, `cancel` and stops the bot. Expect `say: 204`, `cancel: 204`
 and `stop: 204`; errors come back as `{"error":"...","message":"..."}`. Pass another base URL as the
 first argument if you changed the port: `smoke-test.bat http://127.0.0.1:9000`.
 
 ## 2b. BotServer TLS (wss://) locally
 
-`run-test.bat live` uses plain loopback `ws://127.0.0.1:8765`, which is
-allowed. To exercise the TLS path by hand, in Git Bash from the repo root:
+Local workers use plain loopback `ws://`, which is allowed. To exercise the TLS path by hand, in Git Bash from the repo root:
 
 ```bash
 sh deploy/gen-botserver-certs.sh certs
@@ -186,40 +180,24 @@ To check that sign-in messages are gone, send
 over the WebSocket: protocol 4 rejects unknown types. A `profile` auth field is
 also rejected; use `offline` or `token`.
 
-## 4. Live stack (real Minecraft account, no Azure)
+## 4. Live stack (real Microsoft sign-in and real bots)
 
-`run-test.bat live` starts BotServer (no sign-in flags), waits for its port and
-then starts the backend with `DEMO_MODE=false`. `test.env` sets
-`MS_ALLOW_BOTCRAFT_CLIENT_ID=true`, so the backend handles account linking
-with the private legacy device-code flow. The optional website login button is
-**off** by default (`MICROSOFT_SIGNIN=false`); set it to `true` if you want it.
-For browser PKCE instead, remove `MS_ALLOW_BOTCRAFT_CLIENT_ID`, set
-`MS_CLIENT_ID` (approved app) and `MS_REDIRECT_URI` to
-`http://127.0.0.1:8000/api/auth/microsoft/callback`.
+Needs an approved Microsoft app and at least one build in
+`..\workers\<version>\` (`scripts/build-worker.sh`).
 
-1. Open `http://127.0.0.1:8000/`. On a fresh database, use the first-time setup
-   form with `admin@example.com` and `test-setup-token` (`ADMIN_SETUP_TOKEN`
-   from `test.env`).
-2. **Admin → Create user**: create a user, copy the invite link and open it in
-   a private window. Set a password. The new user starts with the Starter
-   preset (Connection only).
-3. **Add account → Sign in with Microsoft**. With the legacy fallback in
-   `test.env`, open `https://www.microsoft.com/link` and enter the code shown.
-   With an approved app, Microsoft sign-in opens in the browser and returns to
-   the site. The account must own Minecraft.
-4. The new account's panel opens when the sign-in is done.
-5. Enter your own server's address and port there, keep a low-health limit and
-   start a Connection bot.
-6. As admin, raise the user to Standard or Full (or set custom limits) in
-   **Admin → Users**, then reload the user window and start a Smart bot. Send
-   a message and a `/` command from its chat input and try **Follow**, **Go to**
-   and **Stop moving**.
-7. As admin, try **Reset password**, **Disable** (their bot stops) and
-   **Enable**, and check the **Audit log**.
+1. In Entra, register `http://localhost:8000/api/auth/microsoft/callback` under
+   **Mobile and desktop applications** and allow public client flows.
+2. Run `run-test.bat live` once. It creates `live.env` (git-ignored, random
+   keys). Set `MS_CLIENT_ID` in it and run it again.
+3. In a second window run `run-test.bat admin`, open the link it prints and
+   choose a user name and password. Then click **Add account** and sign in with
+   Microsoft; the account must own Minecraft: Java Edition.
+4. Open the account, enter a server, pick its version and start a bot. Smart
+   bots can chat, follow and walk.
+5. Invite a second user from the Admin page and check that neither of you sees
+   the other's accounts.
 
-Stop with Ctrl+C. If cmd asks `Terminate batch job (Y/N)?`, answer `N` — then
-the script also shuts its BotServer down. Answering `Y` leaves BotServer
-running (close its window, or `taskkill /F /IM BotServer.exe`).
+Stop with Ctrl+C. The BotServer processes stop with the backend.
 
 ## Resetting / troubleshooting
 
@@ -230,8 +208,7 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
   with that admin, or delete `data\test.db` to start fresh. On a fresh
   database, first-admin setup only works while no active admin exists.
 - **"Setup token is missing or incorrect":** use the exact `ADMIN_SETUP_TOKEN`
-  from `test.env` (`test-setup-token`). If `ADMIN_EMAILS` is set, the setup
-  email must be on it.
+  from `test.env` (`test-setup-token`).
 - **Invite or reset link invalid:** links work once and expire after
   `INVITE_TTL_HOURS` (24 by default). Create a new invite or reset link in the
   Admin tab. A new link invalidates the previous one.
@@ -240,21 +217,23 @@ running (close its window, or `taskkill /F /IM BotServer.exe`).
   PKCE) or `MS_ALLOW_BOTCRAFT_CLIENT_ID=true` (private legacy device-code
   fallback). `test.env` sets the legacy flag.
 - **Smart bot option missing or disabled:** the plan has `max_smart_bots = 0`
-  or all Smart slots are in use. Raise the preset or custom limit in the Admin
+  or all Smart slots are in use. Raise the limit in the Admin
   tab, or stop a Smart bot.
-- **Old tier environment variables:** `DEFAULT_TIER`, `MAX_ACCOUNTS_TIER1/2`
-  and `MAX_BOTS_TIER1/2` are gone. Use `DEFAULT_PRESET` and per-user limits.
+- **Old settings:** `ADMIN_EMAILS`, `DEFAULT_PRESET`, `DEFAULT_TIER`,
+  `MAX_ACCOUNTS_TIER1/2` and `MAX_BOTS_TIER1/2` are ignored. Limits are set in the
+  Admin page.
+- **"Too many sign-in attempts":** wait 10 minutes, or restart the backend.
 - **Port already in use:** `netstat -ano | findstr 127.0.0.1:8000`, then
   `taskkill /F /PID <pid>`; change `PORT` and `PUBLIC_URL` together.
 - **`Origin is not allowed`:** open the exact `PUBLIC_URL` host and port.
-- **`502 bot server unavailable` (live):** BotServer is down or the token in
+- **`502 bot server unavailable`:** BotServer is down or the token in
   `test.env` differs from `--token`.
-- **BotServer exits with an assets error:** it must run from `Botcraft\bin`;
-  `run-test.bat live` handles that, a manual start must `cd` there first.
-- **`404` on `/api/auth/demo`:** `DEMO_MODE` is not `true`; use email/password
+- **BotServer exits with an assets error:** a manual start must run from
+  `Botcraft\bin`.
+- **`404` on `/api/auth/demo`:** `DEMO_MODE` is not `true`; use a user name and password
   or an invite link.
 - **Microsoft sign-in does not finish:** with browser PKCE, confirm
-  `MS_REDIRECT_URI` matches the app registration and open the site from the
+  `MS_REDIRECT_URI` matches the app registration exactly and open the site from the
   same browser that started the sign-in. With the legacy device code, the
   backend polls Microsoft every ~6 s; leave the dialog open. Pending flows
   expire after `MS_FLOW_TTL_S` (600 s).

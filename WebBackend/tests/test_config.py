@@ -15,7 +15,6 @@ from backend.config import (
     parse_encryption_key,
     validate,
 )
-from backend.plans import PRESETS
 
 
 def test_encryption_key_accepts_base64_and_hex():
@@ -69,31 +68,20 @@ def test_production_needs_public_url_and_admin_setup_token():
         validate(Config(env="production", public_url="http://127.0.0.1:8000", **secure))
     with pytest.raises(ConfigError, match="ADMIN_SETUP_TOKEN"):
         validate(Config(env="production", public_url="https://bots.example.com", **secure))
-    with pytest.raises(ConfigError, match="ADMIN_SETUP_TOKEN"):
-        validate(Config(
-            env="production", public_url="https://bots.example.com",
-            admin_emails=("admin@example.com",), **secure,
-        ))
 
-    validate(Config(
-        env="production", public_url="https://bots.example.com",
-        admin_emails=("admin@example.com",), admin_setup_token="tok", **secure,
-    ))
     validate(Config(
         env="production", public_url="https://bots.example.com",
         admin_setup_token="tok", **secure,
     ))
 
 
-def test_presets_and_invite_ttl_are_validated():
+def test_invite_ttl_is_validated():
     key = b"k" * 32
     base = dict(botserver_token="s", encryption_key=key)
 
     validate(Config(**base))
-    for preset in PRESETS:
-        validate(Config(default_preset=preset, **base))
-    with pytest.raises(ConfigError, match="DEFAULT_PRESET"):
-        validate(Config(default_preset="gold", **base))
+    with pytest.raises(ConfigError, match="LOGIN_FAILURE_LIMIT"):
+        validate(Config(login_failure_limit=0, **base))
     with pytest.raises(ConfigError, match="INVITE_TTL_HOURS"):
         validate(Config(invite_ttl_hours=0, **base))
     with pytest.raises(ConfigError, match="INVITE_TTL_HOURS"):
@@ -102,8 +90,8 @@ def test_presets_and_invite_ttl_are_validated():
 
 def test_loaded_defaults_are_invite_only_and_password_first(tmp_path, monkeypatch):
     for name in (
-        "REGISTRATION_ENABLED", "MICROSOFT_SIGNIN", "DEFAULT_PRESET",
-        "INVITE_TTL_HOURS", "ADMIN_EMAILS", "ADMIN_SETUP_TOKEN", "APP_ENV",
+        "REGISTRATION_ENABLED", "MICROSOFT_SIGNIN",
+        "INVITE_TTL_HOURS", "ADMIN_SETUP_TOKEN", "APP_ENV",
         "DEMO_MODE", "PUBLIC_URL", "FRONTEND_URL", "BOTSERVER_URL",
         "BOTSERVER_TOKEN", "DB_PATH", "MS_CLIENT_ID", "MS_CLIENT_SECRET",
         "MS_TENANT", "MS_REDIRECT_URI", "MS_ALLOW_BOTCRAFT_CLIENT_ID",
@@ -116,14 +104,12 @@ def test_loaded_defaults_are_invite_only_and_password_first(tmp_path, monkeypatc
 
     config = load_config()
     assert config.registration_enabled is False
-    assert config.microsoft_signin is False
     assert config.ms_client_id == ""
     assert config.ms_allow_botcraft_client_id is False
     assert config.auth_mode is None
     assert config.microsoft_configured is False
     assert config.ms_tenant == "consumers"
     assert config.ms_redirect == "http://127.0.0.1:8000/api/auth/microsoft/callback"
-    assert config.default_preset == "starter"
     assert config.invite_ttl_hours == 24
 
 
@@ -136,18 +122,13 @@ def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
         cookie_secure=False,
     )
 
-    # Turning the button on without any Microsoft app is a config error.
-    with pytest.raises(ConfigError, match="MS_CLIENT_ID"):
-        validate(Config(microsoft_signin=True, **base))
-
     # Botcraft's public app ID is refused without the explicit private flag.
     with pytest.raises(ConfigError, match="MS_ALLOW_BOTCRAFT_CLIENT_ID"):
-        validate(Config(ms_client_id=BOTCRAFT_CLIENT_ID, microsoft_signin=True, **base))
+        validate(Config(ms_client_id=BOTCRAFT_CLIENT_ID, **base))
 
     # Private self-hosting can opt into the legacy device-code fallback.
     legacy = Config(
         ms_allow_botcraft_client_id=True,
-        microsoft_signin=True,
         **base,
     )
     validate(legacy)
@@ -158,14 +139,12 @@ def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
     validate(Config(
         ms_client_id=BOTCRAFT_CLIENT_ID,
         ms_allow_botcraft_client_id=True,
-        microsoft_signin=True,
         **base,
     ))
 
     approved = Config(
         ms_client_id="11111111-2222-3333-4444-555555555555",
         ms_redirect_uri="http://127.0.0.1:8000/api/auth/microsoft/callback",
-        microsoft_signin=True,
         **base,
     )
     validate(approved)
@@ -202,7 +181,6 @@ def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
             cookie_secure=False,
             admin_setup_token="tok",
             ms_allow_botcraft_client_id=True,
-            microsoft_signin=True,
             encryption_key=key,
             botserver_token="s",
         ))
@@ -212,7 +190,6 @@ def test_microsoft_config_requires_an_approved_app_or_explicit_legacy_flag():
         cookie_secure=True,
         admin_setup_token="tok",
         ms_allow_botcraft_client_id=True,
-        microsoft_signin=True,
         encryption_key=key,
         botserver_token="s",
     ))

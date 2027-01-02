@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: 2026 AFKeeper contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Single Microsoft auth service for website sign-in and account linking.
+"""Microsoft sign-in for linking a Minecraft account to a signed-in user.
+
+It is never a website login: every flow belongs to the website user who started
+it, and only that user can finish it.
 
 Two modes are supported:
 
@@ -9,7 +12,7 @@ Two modes are supported:
   The OAuth state is stored as a SHA-256 hash, the PKCE verifier is encrypted
   and bound to the flow id, and the browser holds an HttpOnly binder cookie.
   The callback consumes the flow atomically, so a state, code or cookie replay
-  never creates a second session.
+  does nothing.
 * ``device`` (legacy private fallback): Botcraft's public app with a device
   code. The device code is encrypted at rest and polled server-side.
 
@@ -31,10 +34,8 @@ from .config import Config
 from .db import Database, now
 from .errors import (
     Conflict,
-    Forbidden,
     NotFound,
     ServiceError,
-    Unauthorized,
     UpstreamError,
 )
 from .microsoft import AuthError, MicrosoftAuth, MsaToken, pkce_challenge
@@ -53,13 +54,11 @@ def _flow_aad(flow_id: str) -> str:
 @dataclass(frozen=True)
 class CallbackResult:
     flow_id: str | None
-    login_user_id: str | None = None
 
 
 @dataclass(frozen=True)
 class PollResult:
     flow: dict[str, Any]
-    login_user_id: str | None = None
 
 
 class AuthService:
@@ -123,23 +122,15 @@ class AuthService:
         status: str,
         error: str | None = None,
         *,
-        user_id: str | None = None,
         account_id: str | None = None,
     ) -> None:
         with self.db.connect() as connection:
             if status == "complete":
-                if user_id is not None:
-                    connection.execute(
-                        "UPDATE ms_flows SET status = ?, error = NULL, flow_secret = NULL, "
-                        "user_id = ?, account_id = ? WHERE flow_id = ?",
-                        (status, user_id, account_id, flow_id),
-                    )
-                else:
-                    connection.execute(
-                        "UPDATE ms_flows SET status = ?, error = NULL, flow_secret = NULL, "
-                        "account_id = ? WHERE flow_id = ?",
-                        (status, account_id, flow_id),
-                    )
+                connection.execute(
+                    "UPDATE ms_flows SET status = ?, error = NULL, flow_secret = NULL, "
+                    "account_id = ? WHERE flow_id = ?",
+                    (status, account_id, flow_id),
+                )
             else:
                 connection.execute(
                     "UPDATE ms_flows SET status = ?, error = ?, flow_secret = NULL "
@@ -160,29 +151,24 @@ class AuthService:
 
     # -- start -------------------------------------------------------------
 
-    async def start(
-        self, mode: str, user: users.User | None
-    ) -> tuple[dict[str, Any], str]:
+    async def start(self, user: users.User) -> tuple[dict[str, Any], str]:
         """Start a flow. Returns (public flow payload, binder cookie or '')."""
         if self.config.demo_mode:
             raise ServiceError("Microsoft sign-in is disabled in demo mode")
         auth_mode = self.config.auth_mode
         if auth_mode is None:
             raise ServiceError(
-                "Microsoft sign-in is disabled on this server; sign in with email and password"
+                "Microsoft sign-in is not set up on this server, so no Minecraft "
+                "account can be linked"
             )
-        if mode == "login" and not self.config.microsoft_signin:
-            # Hiding the button is not enough: a login creates a website user,
-            # so an open endpoint would bypass invite-only accounts.
-            raise Forbidden("website sign-in with Microsoft is disabled on this server")
-        if mode == "link":
-            if user is None:
-                raise Unauthorized("sign-in required to link another account")
-            if user.status != "active":
-                raise Forbidden("this account is disabled; contact an admin")
-            plan = plans.plan_for(user)
-            if accounts.count_accounts(self.db, user.id) >= plan.max_accounts:
-                raise Conflict(f"you can have at most {plan.max_accounts} linked accounts")
+        plan = plans.plan_for(user)
+        linked = accounts.list_accounts(self.db, user.id)
+        # At the limit, an expired account may still sign in again;
+        # complete_link refuses a new one.
+        if len(linked) >= plan.max_accounts and not any(
+            account.reauth_required for account in linked
+        ):
+            raise Conflict(f"you can have at most {plan.max_accounts} linked accounts")
 
         flow_id = "msf_" + new_token(24)
         binder = new_token(32)
@@ -209,12 +195,11 @@ class AuthService:
                 connection.execute(
                     "INSERT INTO ms_flows(flow_id, mode, auth_mode, user_id, state_hash, "
                     "binder_hash, flow_secret, redirect_uri, interval_s, status, "
-                    "next_poll_at, created_at, expires_at) VALUES (?, ?, 'pkce', ?, ?, ?, ?, ?, "
+                    "next_poll_at, created_at, expires_at) VALUES (?, 'link', 'pkce', ?, ?, ?, ?, ?, "
                     "5, 'pending', 0, ?, ?)",
                     (
                         flow_id,
-                        mode,
-                        user.id if user else None,
+                        user.id,
                         token_hash(state),
                         token_hash(binder),
                         self.box.seal(verifier, _flow_aad(flow_id)),
@@ -240,11 +225,10 @@ class AuthService:
             connection.execute(
                 "INSERT INTO ms_flows(flow_id, mode, auth_mode, user_id, state_hash, "
                 "binder_hash, flow_secret, interval_s, status, next_poll_at, created_at, "
-                "expires_at) VALUES (?, ?, 'device', ?, NULL, ?, ?, ?, 'pending', 0, ?, ?)",
+                "expires_at) VALUES (?, 'link', 'device', ?, NULL, ?, ?, ?, 'pending', 0, ?, ?)",
                 (
                     flow_id,
-                    mode,
-                    user.id if user else None,
+                    user.id,
                     token_hash(binder),
                     self.box.seal(code.device_code, _flow_aad(flow_id)),
                     code.interval,
@@ -270,32 +254,20 @@ class AuthService:
         self, flow_id: str, row: sqlite3.Row, msa: MsaToken
     ) -> CallbackResult:
         try:
-            if row["mode"] == "link":
-                owner = users.get_user(self.db, row["user_id"])
-                account_id = await accounts.complete_link(
-                    self.db,
-                    self.box,
-                    self.microsoft,
-                    owner.id,
-                    msa,
-                    max_accounts=plans.plan_for(owner).max_accounts,
-                )
-                self._finish(flow_id, "complete", account_id=account_id)
-                if self._on_accounts_changed is not None:
-                    self._on_accounts_changed(owner.id)
-                log.info("linked Minecraft account %s for %s", account_id, owner.id)
-                return CallbackResult(flow_id=flow_id)
-
-            user_id, account_id, _ = await accounts.complete_login(
+            owner = users.get_user(self.db, row["user_id"])
+            account_id = await accounts.complete_link(
                 self.db,
                 self.box,
                 self.microsoft,
+                owner.id,
                 msa,
-                default_preset=self.config.default_preset,
+                max_accounts=plans.plan_for(owner).max_accounts,
             )
-            self._finish(flow_id, "complete", user_id=user_id, account_id=account_id)
-            log.info("Microsoft sign-in completed for %s", user_id)
-            return CallbackResult(flow_id=flow_id, login_user_id=user_id)
+            self._finish(flow_id, "complete", account_id=account_id)
+            if self._on_accounts_changed is not None:
+                self._on_accounts_changed(owner.id)
+            log.info("linked Minecraft account %s for %s", account_id, owner.id)
+            return CallbackResult(flow_id=flow_id)
         except (ServiceError, AuthError) as failure:
             if isinstance(failure, AuthError):
                 log.warning("Microsoft sign-in failed: %s", failure)
@@ -314,8 +286,8 @@ class AuthService:
         state: str,
         code: str,
         error: str,
-        error_description: str,
         binder: str,
+        user: users.User | None,
     ) -> CallbackResult:
         """Consume a PKCE callback. Returns the flow id, or None if invalid."""
         if not state:
@@ -329,12 +301,9 @@ class AuthService:
             return CallbackResult(flow_id=None)
         flow_id = row["flow_id"]
 
-        # The flow only completes in the same browser that started it.
-        if (
-            not binder
-            or not row["binder_hash"]
-            or not constant_time_equals(token_hash(binder), str(row["binder_hash"]))
-        ):
+        # The flow only completes in the same browser that started it, and only
+        # while the website user who started it is still signed in there.
+        if not self._binder_ok(row, binder) or not self._owned_by(row, user):
             return CallbackResult(flow_id=None)
 
         if row["status"] != "pending":
@@ -383,6 +352,12 @@ class AuthService:
             and constant_time_equals(token_hash(binder), str(row["binder_hash"]))
         )
 
+    @staticmethod
+    def _owned_by(row: sqlite3.Row, user: users.User | None) -> bool:
+        return (
+            user is not None and row["mode"] == "link" and row["user_id"] == user.id
+        )
+
     async def poll(
         self, flow_id: str, user: users.User | None, binder: str
     ) -> PollResult:
@@ -391,7 +366,7 @@ class AuthService:
             raise NotFound("sign-in not found")
         if row["auth_mode"] == "device" and not self._binder_ok(row, binder):
             raise NotFound("sign-in not found")
-        if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
+        if not self._owned_by(row, user):
             raise NotFound("sign-in not found")
         if row["status"] != "pending":
             return PollResult(self._flow_out(row))
@@ -428,17 +403,14 @@ class AuthService:
 
         if not self._consume(flow_id):
             return PollResult(self._flow_out(self._get_flow(flow_id)))
-        result = await self._complete(flow_id, row, msa)
-        return PollResult(
-            self._flow_out(self._get_flow(flow_id)),
-            login_user_id=result.login_user_id,
-        )
+        await self._complete(flow_id, row, msa)
+        return PollResult(self._flow_out(self._get_flow(flow_id)))
 
     def cancel(self, flow_id: str, user: users.User | None, binder: str) -> None:
         row = self._get_flow(flow_id)
         if row is None or not self._binder_ok(row, binder):
             raise NotFound("sign-in not found")
-        if row["mode"] == "link" and (user is None or user.id != row["user_id"]):
+        if not self._owned_by(row, user):
             raise NotFound("sign-in not found")
         with self.db.connect() as connection:
             # A flow that is already processing or finished is kept.

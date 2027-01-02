@@ -302,6 +302,11 @@ class MicrosoftAuth:
         )
         mc_token = body.get("access_token")
         if not mc_token:
+            if "invalid app registration" in str(body.get("errorMessage", "")).lower():
+                raise AuthError(
+                    "Mojang has not enabled this server's Microsoft app (MS_CLIENT_ID) "
+                    "for Minecraft sign-in yet"
+                )
             raise AuthError(f"Minecraft login failed: {_short(body)}")
         expires_in = int(body.get("expires_in", 86400))
 

@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: 2026 AFKeeper contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Quota presets and per-user plans.
+"""Per-user limits and what they allow.
 
-A user has one preset plus three effective limits stored on the user row:
-max_accounts, max_bots and max_smart_bots. Presets are starting points; an
-admin can override any limit.
+Each user row stores max_accounts, max_bots and max_smart_bots. An admin enters
+them when creating a user; people who register get the ones set for registration.
 
 Bots have one of two kinds: CONNECTION (light connection-only client) or SMART
 (full client with commands). The old AFK/ACTIVE names are accepted as input
@@ -53,35 +52,11 @@ def capabilities_for(kind: str) -> list[str]:
     return list(CAPABILITIES.get(normalize_kind(kind) or KIND_CONNECTION, CAPABILITIES[KIND_CONNECTION]))
 
 
-@dataclass(frozen=True)
-class Preset:
-    slug: str
-    name: str
-    max_accounts: int
-    max_bots: int
-    max_smart_bots: int
-
-    def as_dict(self) -> dict:
-        return asdict(self)
-
-
-PRESETS: dict[str, Preset] = {
-    "starter": Preset("starter", "Starter", max_accounts=3, max_bots=3, max_smart_bots=0),
-    "standard": Preset("standard", "Standard", max_accounts=10, max_bots=6, max_smart_bots=2),
-    "full": Preset("full", "Full", max_accounts=20, max_bots=10, max_smart_bots=10),
-}
-DEFAULT_PRESET = "starter"
-
-
-def preset_list() -> list[dict]:
-    return [preset.as_dict() for preset in PRESETS.values()]
-
-
-def require_preset(value: str) -> Preset:
-    preset = PRESETS.get((value or "").strip().lower())
-    if preset is None:
-        raise ServiceError("quota preset must be one of: " + ", ".join(PRESETS))
-    return preset
+# (max_accounts, max_bots, max_smart_bots)
+# For people who register, until an admin saves the registration settings.
+DEFAULT_LIMITS = (3, 3, 0)
+# For the first admin.
+ADMIN_LIMITS = (20, 10, 10)
 
 
 def validate_limits(max_accounts: int, max_bots: int, max_smart_bots: int) -> None:
@@ -98,28 +73,8 @@ def validate_limits(max_accounts: int, max_bots: int, max_smart_bots: int) -> No
         raise ServiceError("max_smart_bots cannot be higher than max_bots")
 
 
-def resolve_limits(
-    preset: str,
-    max_accounts: int | None = None,
-    max_bots: int | None = None,
-    max_smart_bots: int | None = None,
-) -> tuple[str, int, int, int]:
-    """Return (preset_slug, max_accounts, max_bots, max_smart_bots).
-
-    A missing limit takes the preset value; explicit values override it.
-    """
-    base = require_preset(preset)
-    accounts = base.max_accounts if max_accounts is None else max_accounts
-    bots = base.max_bots if max_bots is None else max_bots
-    smart = base.max_smart_bots if max_smart_bots is None else max_smart_bots
-    validate_limits(accounts, bots, smart)
-    return base.slug, accounts, bots, smart
-
-
 @dataclass(frozen=True)
 class Plan:
-    preset: str
-    name: str
     max_accounts: int
     max_bots: int
     max_smart_bots: int
@@ -138,14 +93,9 @@ class Plan:
 
 def plan_for(user: Any) -> Plan:
     """Build the effective plan from the limits stored on a user row."""
-    preset = PRESETS.get(getattr(user, "quota_preset", "") or DEFAULT_PRESET)
-    if preset is None:
-        preset = PRESETS[DEFAULT_PRESET]
     smart = max(0, int(getattr(user, "max_smart_bots", 0) or 0))
     smart_enabled = smart > 0
     return Plan(
-        preset=preset.slug,
-        name=preset.name,
         max_accounts=max(0, int(getattr(user, "max_accounts", 0) or 0)),
         max_bots=max(0, int(getattr(user, "max_bots", 0) or 0)),
         max_smart_bots=smart,

@@ -60,34 +60,33 @@ def test_v1_database_is_migrated_in_place(tmp_path):
         version = migrated.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()["value"]
-        assert version == "6"
+        assert version == "7"
 
         columns = {
             row["name"] for row in migrated.execute("PRAGMA table_info(users)").fetchall()
         }
         assert {
-            "email", "password_hash", "display_name", "is_admin", "status",
-            "quota_preset", "max_accounts", "max_bots", "max_smart_bots",
+            "username", "password_hash", "display_name", "is_admin", "status",
+            "max_accounts", "max_bots", "max_smart_bots",
         } <= columns
 
         old = migrated.execute("SELECT * FROM users WHERE id = 'usr_old'").fetchone()
         assert old["status"] == "active"
-        assert old["quota_preset"] == "starter"
         assert (old["max_accounts"], old["max_bots"], old["max_smart_bots"]) == (3, 3, 0)
         assert old["is_admin"] == 0
 
         migrated.execute(
-            "UPDATE users SET email = 'old@example.com' WHERE id = 'usr_old'"
+            "UPDATE users SET username = 'old' WHERE id = 'usr_old'"
         )
         try:
             migrated.execute(
-                "INSERT INTO users(id, email, created_at) VALUES('usr_dup', ?, ?)",
-                ("OLD@example.com", 2),
+                "INSERT INTO users(id, username, created_at) VALUES('usr_dup', ?, ?)",
+                ("OLD", 2),
             )
         except sqlite3.IntegrityError:
             pass
         else:
-            raise AssertionError("case-insensitive email index was not created")
+            raise AssertionError("case-insensitive user name index was not created")
 
         assert "auth_profile" in {
             row["name"] for row in migrated.execute("PRAGMA table_info(accounts)")
@@ -110,7 +109,7 @@ def test_v1_database_is_migrated_in_place(tmp_path):
         assert migrated.execute("SELECT COUNT(*) AS count FROM audit_log").fetchone()["count"] == 0
 
 
-def test_v3_database_maps_old_tiers_to_presets(tmp_path):
+def test_v3_database_maps_old_tiers_to_limits(tmp_path):
     path = tmp_path / "v3.db"
     connection = sqlite3.connect(path)
     connection.executescript(
@@ -145,22 +144,20 @@ def test_v3_database_maps_old_tiers_to_presets(tmp_path):
         version = migrated.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()["value"]
-        assert version == "6"
+        assert version == "7"
         rows = {
             row["id"]: row
             for row in migrated.execute("SELECT * FROM users").fetchall()
         }
         starter = rows["usr_starter"]
-        assert (starter["status"], starter["quota_preset"]) == ("active", "starter")
+        assert starter["status"] == "active"
         assert (starter["max_accounts"], starter["max_bots"], starter["max_smart_bots"]) == (3, 3, 0)
 
         full_user = rows["usr_full"]
-        assert full_user["quota_preset"] == "full"
         assert (full_user["max_accounts"], full_user["max_bots"], full_user["max_smart_bots"]) == (20, 10, 10)
         assert full_user["is_admin"] == 0
 
         admin = rows["usr_admin"]
-        assert admin["quota_preset"] == "full"
         assert (admin["max_accounts"], admin["max_bots"], admin["max_smart_bots"]) == (20, 10, 10)
         assert admin["is_admin"] == 1
         assert migrated.execute("SELECT COUNT(*) AS count FROM audit_log").fetchone()["count"] == 0
@@ -237,7 +234,7 @@ def test_v4_database_renames_kinds_and_adds_bot_version(tmp_path):
         version = migrated.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()["value"]
-        assert version == "6"
+        assert version == "7"
         columns = {
             row["name"] for row in migrated.execute("PRAGMA table_info(bots)").fetchall()
         }
@@ -256,7 +253,7 @@ def test_v4_database_renames_kinds_and_adds_bot_version(tmp_path):
     with db.connect() as reopened:
         assert reopened.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()["value"] == "6"
+        ).fetchone()["value"] == "7"
 
 
 def test_v5_database_adds_pkce_columns_and_marks_botcraft_accounts_for_relink(tmp_path):
@@ -342,7 +339,7 @@ def test_v5_database_adds_pkce_columns_and_marks_botcraft_accounts_for_relink(tm
     with db.connect() as migrated:
         assert migrated.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()["value"] == "6"
+        ).fetchone()["value"] == "7"
         flow_columns = {
             row["name"] for row in migrated.execute("PRAGMA table_info(ms_flows)").fetchall()
         }
@@ -376,3 +373,50 @@ def test_v5_database_adds_pkce_columns_and_marks_botcraft_accounts_for_relink(tm
             pass
         else:
             raise AssertionError("state_hash must be unique")
+
+
+def test_v6_database_turns_emails_into_unique_user_names(tmp_path):
+    path = tmp_path / "v6.db"
+    db = Database(str(path))
+    db.init()
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        DROP INDEX users_username_key;
+        ALTER TABLE users RENAME COLUMN username TO email;
+        ALTER TABLE users ADD COLUMN quota_preset TEXT NOT NULL DEFAULT 'starter';
+        CREATE UNIQUE INDEX users_email_key
+            ON users(email COLLATE NOCASE) WHERE email IS NOT NULL;
+        UPDATE meta SET value = '6' WHERE key = 'schema_version';
+        INSERT INTO users(id, email, password_hash, display_name, is_admin, max_bots, created_at)
+            VALUES('usr_1', 'x@example.com', 'hash-1', 'Steve', 1, 9, 1),
+                  ('usr_2', 'other.mail+a@example.com', 'hash-2', 'steve', 0, 3, 2),
+                  ('usr_3', 'steve@example.com', 'hash-3', 'STEVE', 0, 3, 3),
+                  ('usr_4', 'ab@example.com', 'hash-4', 'My Friend', 0, 3, 4),
+                  ('usr_5', NULL, '', 'Steve', 0, 3, 5);
+        INSERT INTO accounts(id, user_id, mc_uuid, mc_name, refresh_token, created_at, updated_at)
+            VALUES('acc_1', 'usr_1', 'uuid-1', 'Steve', X'0102', 1, 1);
+        INSERT INTO audit_log(at, actor_id, actor_label, action, target_user_id, target_label, detail)
+            VALUES(1, 'usr_1', 'x@example.com', 'admin.setup', 'usr_1', 'x@example.com',
+                   '{"email": "x@example.com"}');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    db.init()
+    db.init()  # opening it again changes nothing
+    with db.connect() as migrated:
+        names = {row["id"]: row["username"] for row in migrated.execute("SELECT * FROM users")}
+        assert names == {
+            "usr_1": "Steve", "usr_2": "other.maila", "usr_3": "STEVE2",
+            "usr_4": "My_Friend", "usr_5": None,
+        }
+        admin = migrated.execute("SELECT * FROM users WHERE id = 'usr_1'").fetchone()
+        assert (admin["password_hash"], admin["is_admin"], admin["max_bots"]) == ("hash-1", 1, 9)
+        account = migrated.execute("SELECT * FROM accounts").fetchone()
+        assert (account["user_id"], account["refresh_token"]) == ("usr_1", b"\x01\x02")
+        entry = migrated.execute("SELECT * FROM audit_log").fetchone()
+        assert (entry["actor_label"], entry["target_label"], entry["detail"]) == (
+            "Steve", "Steve", "{}",
+        )

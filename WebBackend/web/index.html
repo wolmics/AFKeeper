@@ -20,8 +20,7 @@
     <section id="setup-card" class="box hidden">
       <h2>Create the first admin</h2>
       <form id="setup-form" class="stack">
-        <label>Email <input id="setup-email" type="email" autocomplete="email" required maxlength="320"></label>
-        <label>Display name (optional) <input id="setup-name" autocomplete="nickname" maxlength="40"></label>
+        <label>User name <input id="setup-username" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" title="3 to 32 letters, digits, _ . or -"></label>
         <label>Password <input id="setup-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
         <label>Setup token <input id="setup-token" type="password" autocomplete="off" required maxlength="200" aria-describedby="setup-token-hint"></label>
         <p class="hint" id="setup-token-hint">The value of <code>ADMIN_SETUP_TOKEN</code> in the env file this server was started with.</p>
@@ -33,6 +32,7 @@
       <h2 id="token-title">Set your password</h2>
       <p class="hint" id="token-desc">Checking this link…</p>
       <form id="token-form" class="stack">
+        <label id="token-username-row" class="hidden">User name <input id="token-username" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" title="3 to 32 letters, digits, _ . or -"></label>
         <label>New password <input id="token-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
         <label>Repeat password <input id="token-confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
         <button class="primary" type="submit">Save and sign in</button>
@@ -43,7 +43,7 @@
     <section id="auth-card" class="box hidden">
       <form id="login-form" class="stack">
         <h2>Sign in</h2>
-        <label>Email <input id="login-email" type="email" autocomplete="email" required maxlength="320"></label>
+        <label>User name <input id="login-username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="64"></label>
         <label>Password <input id="login-password" type="password" autocomplete="current-password" required maxlength="200"></label>
         <button class="primary" type="submit">Sign in</button>
         <button type="button" class="link hidden" id="to-register">Create an account</button>
@@ -51,22 +51,20 @@
 
       <form id="register-form" class="stack hidden">
         <h2>Create an account</h2>
-        <label>Email <input id="register-email" type="email" autocomplete="email" required maxlength="320"></label>
-        <label>Display name (optional) <input id="register-name" autocomplete="nickname" maxlength="40"></label>
+        <label>User name <input id="register-username" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" title="3 to 32 letters, digits, _ . or -"></label>
         <label>Password <input id="register-password" type="password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
         <button class="primary" type="submit">Create account</button>
         <button type="button" class="link" id="to-login">Sign in instead</button>
       </form>
 
-      <div id="microsoft-login-box" class="stack split hidden">
-        <button type="button" id="microsoft-login-button">Sign in with Microsoft</button>
-        <p class="hint hidden" id="microsoft-login-hint">Uses a device code. Only enter a code that you requested here yourself.</p>
-      </div>
-
       <form id="demo-login-form" class="stack split hidden">
         <h2>Demo sign-in</h2>
         <label>Name <input id="demo-username" value="tester" maxlength="32" required></label>
-        <label>Limits (accounts / bots / Smart bots) <select id="demo-preset"></select></label>
+        <div class="line wrap">
+          <label class="limit">Accounts <input id="demo-accounts" type="number" min="0" max="1000" value="10" required></label>
+          <label class="limit">Instances <input id="demo-bots" type="number" min="0" max="1000" value="6" required></label>
+          <label class="limit">Smart <input id="demo-smart" type="number" min="0" max="1000" value="2" required></label>
+        </div>
         <label class="check"><input id="demo-admin" type="checkbox"> Admin</label>
         <button type="submit">Open demo</button>
       </form>
@@ -114,6 +112,7 @@
           <span id="bot-state" class="pill"></span>
           <button type="button" id="stop-button" class="danger hidden">Stop</button>
         </div>
+        <nav id="instance-list" class="instances hidden" aria-label="Instances of this account"></nav>
         <p id="bot-error" class="notice hidden"></p>
 
         <dl class="facts">
@@ -124,7 +123,7 @@
           <div><dt>Leaves at</dt><dd id="fact-low"></dd></div>
           <div><dt>Server</dt><dd id="fact-server"></dd></div>
           <div id="fact-pos-row"><dt>Position</dt><dd id="fact-pos"></dd></div>
-          <div><dt>Bot</dt><dd id="fact-kind"></dd></div>
+          <div><dt>Type</dt><dd id="fact-kind"></dd></div>
         </dl>
 
         <div class="columns">
@@ -159,7 +158,7 @@
                 <span class="with-unit"><input id="start-low-health" form="bot-form" type="number" min="0" max="20" step="0.5" required> of 20 health</span>
               </label>
               <button class="primary low-save hidden" type="submit" form="bot-form" id="low-save">Save and reconnect</button>
-              <p class="hint">The bot disconnects and stays offline until you start it again. 0 turns this off.</p>
+              <p class="hint">The instance disconnects and stays offline until you start it again. 0 turns this off.</p>
             </section>
 
             <section>
@@ -171,7 +170,7 @@
                 </div>
                 <label>Minecraft version <select id="start-version" required aria-describedby="version-note"></select></label>
                 <p class="hint" id="version-note"></p>
-                <label>Bot type <select id="start-kind" aria-describedby="kind-note"></select></label>
+                <label>Type <select id="start-kind" aria-describedby="kind-note"></select></label>
                 <p class="hint" id="kind-note"></p>
                 <button class="primary" type="submit" id="start-button">Start</button>
                 <p class="hint" id="start-note"></p>
@@ -181,6 +180,7 @@
             <section>
               <h2 class="icon icon-person">Account</h2>
               <p id="account-link-state" class="hint"></p>
+              <button type="button" id="relink-account" class="primary hidden">Sign in again</button>
               <button type="button" id="remove-account" class="danger">Remove account</button>
             </section>
           </div>
@@ -193,8 +193,7 @@
       <section>
         <h2>User</h2>
         <dl class="kv">
-          <div><dt>Name</dt><dd id="settings-name"></dd></div>
-          <div><dt>Email</dt><dd id="settings-email"></dd></div>
+          <div><dt>User name</dt><dd id="settings-name"></dd></div>
           <div><dt>Sign-in</dt><dd id="settings-auth"></dd></div>
         </dl>
       </section>
@@ -202,8 +201,8 @@
         <h2>Limits</h2>
         <dl class="kv">
           <div><dt>Minecraft accounts</dt><dd id="limit-accounts"></dd></div>
-          <div><dt>Running bots</dt><dd id="limit-bots"></dd></div>
-          <div><dt>Smart bots</dt><dd id="limit-smart"></dd></div>
+          <div><dt>Running instances</dt><dd id="limit-bots"></dd></div>
+          <div><dt>Smart instances</dt><dd id="limit-smart"></dd></div>
         </dl>
       </section>
       <section>
@@ -231,7 +230,7 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>User</th><th>Status</th><th>Preset</th><th>Accounts / bots / Smart</th><th>Admin</th><th>In use</th><th>Actions</th></tr>
+              <tr><th>User</th><th>Status</th><th>Accounts / instances / Smart</th><th>Admin</th><th>In use</th><th>Actions</th></tr>
             </thead>
             <tbody id="admin-users-body"></tbody>
           </table>
@@ -239,19 +238,30 @@
       </section>
 
       <section>
+        <h2>Registration</h2>
+        <form id="admin-registration-form" class="stack">
+          <label class="check"><input id="registration-enabled" type="checkbox"> Anyone can create an account</label>
+          <div class="line wrap">
+            <label class="limit">Accounts <input id="registration-accounts" type="number" min="0" max="1000" required></label>
+            <label class="limit">Instances <input id="registration-bots" type="number" min="0" max="1000" required></label>
+            <label class="limit">Smart <input id="registration-smart" type="number" min="0" max="1000" required></label>
+          </div>
+          <p class="hint">These limits apply to people who register themselves from now on. Existing users keep theirs.</p>
+          <div><button class="primary" type="submit">Save registration</button></div>
+        </form>
+      </section>
+
+      <section>
         <h2>Create user</h2>
         <form id="admin-create-form" class="stack">
           <div class="line wrap">
-            <label class="grow">Email <input id="admin-create-email" type="email" required maxlength="320"></label>
-            <label class="grow">Display name (optional) <input id="admin-create-name" maxlength="40"></label>
-          </div>
-          <div class="line wrap">
-            <label class="grow">Preset <select id="admin-create-preset"></select></label>
-            <label class="limit">Accounts <input id="admin-create-accounts" type="number" min="0" max="1000" placeholder="Preset"></label>
-            <label class="limit">Bots <input id="admin-create-bots" type="number" min="0" max="1000" placeholder="Preset"></label>
-            <label class="limit">Smart <input id="admin-create-smart" type="number" min="0" max="1000" placeholder="Preset"></label>
+            <label class="grow">User name <input id="admin-create-username" autocomplete="off" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" title="3 to 32 letters, digits, _ . or -"></label>
+            <label class="limit">Accounts <input id="admin-create-accounts" type="number" min="0" max="1000" required></label>
+            <label class="limit">Instances <input id="admin-create-bots" type="number" min="0" max="1000" required></label>
+            <label class="limit">Smart <input id="admin-create-smart" type="number" min="0" max="1000" required></label>
           </div>
           <label class="check"><input id="admin-create-admin" type="checkbox"> Admin</label>
+          <p class="hint">The person who opens the invite link chooses the password.</p>
           <div><button class="primary" type="submit">Create user and invite link</button></div>
         </form>
         <div id="admin-link-box" class="link-box hidden">
@@ -260,19 +270,6 @@
             <input id="admin-link-input" class="mono" readonly aria-label="One-time link">
             <button type="button" id="admin-copy-link">Copy link</button>
           </div>
-        </div>
-      </section>
-
-      <section>
-        <h2>Running bots</h2>
-        <p id="admin-bots-empty" class="hint">No bots are running.</p>
-        <div class="table-wrap">
-          <table id="admin-bots-table" class="hidden">
-            <thead>
-              <tr><th>Account</th><th>Owner</th><th>Server</th><th>Type</th><th>Version</th><th>State</th><th>Health</th><th>Leaves at</th><th>Error</th></tr>
-            </thead>
-            <tbody id="admin-bots-body"></tbody>
-          </table>
         </div>
       </section>
 

@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: 2026 AFKeeper contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""One-time invite and password-reset links.
+"""One-time invite, password-reset and admin links.
+
+An admin who creates an invite or reset link could open it themselves. So
+accepting one removes the Minecraft accounts that user had linked: whoever sets
+the new password has to prove again, at Microsoft, which accounts they own.
+Admin links come from the command line on the server and keep the accounts.
 
 The raw token is returned to the admin once and is never stored. Only its
 SHA-256 hash is kept in `user_tokens`; a database leak cannot be replayed.
@@ -16,10 +21,7 @@ from .config import Config
 from .db import Database, now
 from .errors import Conflict, Forbidden, NotFound, ServiceError
 from .security import hash_password, new_token, token_hash
-from .users import User, get_user, validate_password
-
-PURPOSES = {"invite", "reset"}
-
+from .users import User, get_user, validate_username, validate_password
 
 def _insert_token(
     connection: sqlite3.Connection,
@@ -87,6 +89,20 @@ def create_reset(
     return token, expires_at
 
 
+def create_admin_link(db: Database, config: Config, user: User) -> tuple[str, int]:
+    """Issue a link that lets `user` choose a login and makes them an admin."""
+    if user.status == "disabled":
+        raise Conflict("this user is disabled")
+    with db.connect() as connection:
+        return _insert_token(
+            connection,
+            user_id=user.id,
+            purpose="admin",
+            created_by=None,
+            ttl_hours=config.invite_ttl_hours,
+        )
+
+
 def revoke_user_tokens(connection: sqlite3.Connection, user_id: str) -> None:
     connection.execute("DELETE FROM user_tokens WHERE user_id = ?", (user_id,))
 
@@ -99,7 +115,7 @@ def inspect(db: Database, token: str) -> dict[str, Any] | None:
     timestamp = now()
     with db.connect() as connection:
         row = connection.execute(
-            "SELECT t.purpose, t.expires_at, t.used_at, u.id AS user_id, u.email, "
+            "SELECT t.purpose, t.expires_at, t.used_at, u.id AS user_id, u.username, "
             "u.display_name, u.status FROM user_tokens t "
             "JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
             (token_hash(raw),),
@@ -114,15 +130,20 @@ def inspect(db: Database, token: str) -> dict[str, Any] | None:
         return None
     return {
         "purpose": row["purpose"],
-        "email": row["email"],
-        "display_name": row["display_name"] or row["email"] or "",
+        "username": row["username"],
+        "display_name": row["username"] or row["display_name"] or "",
         "expires_at": int(row["expires_at"]),
         "user_id": row["user_id"],
     }
 
 
-def accept(db: Database, config: Config, token: str, *, password: str) -> tuple[User, str]:
-    """Set the password, consume every token of the user and revoke sessions."""
+def accept(
+    db: Database, config: Config, token: str, *, password: str, username: str | None = None
+) -> tuple[User, str]:
+    """Set the login, consume every token of the user and revoke sessions.
+
+    `username` is only used for a user who has none yet.
+    """
     raw = (token or "").strip()
     validate_password(password, config)
     password_hash = hash_password(password)
@@ -130,7 +151,7 @@ def accept(db: Database, config: Config, token: str, *, password: str) -> tuple[
     with db.connect() as connection:
         row = connection.execute(
             "SELECT t.token_hash, t.user_id, t.purpose, t.expires_at, t.used_at, "
-            "u.email, u.display_name, u.status FROM user_tokens t "
+            "u.username, u.display_name, u.status FROM user_tokens t "
             "JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
             (token_hash(raw),),
         ).fetchone()
@@ -145,6 +166,17 @@ def accept(db: Database, config: Config, token: str, *, password: str) -> tuple[
         if status == "disabled":
             raise Forbidden("this account is disabled; contact an admin")
 
+        name = row["username"]
+        if not name:
+            name = validate_username(username or "")
+            taken = connection.execute(
+                "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (name,)
+            ).fetchone()
+            if taken is not None:
+                raise Conflict("this user name is already taken")
+
+        validate_password(password, config, name)
+
         cursor = connection.execute(
             "UPDATE user_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
             (timestamp, row["token_hash"]),
@@ -152,9 +184,17 @@ def accept(db: Database, config: Config, token: str, *, password: str) -> tuple[
         if cursor.rowcount == 0:
             raise ServiceError("this link was already used")
         connection.execute(
-            "UPDATE users SET password_hash = ?, status = 'active' WHERE id = ?",
-            (password_hash, row["user_id"]),
+            "UPDATE users SET username = ?, password_hash = ?, status = 'active' WHERE id = ?",
+            (name, password_hash, row["user_id"]),
         )
+        if purpose == "admin":
+            connection.execute(
+                "UPDATE users SET is_admin = 1 WHERE id = ?", (row["user_id"],)
+            )
+        else:
+            connection.execute(
+                "DELETE FROM accounts WHERE user_id = ?", (row["user_id"],)
+            )
         connection.execute("DELETE FROM sessions WHERE user_id = ?", (row["user_id"],))
         connection.execute("DELETE FROM user_tokens WHERE user_id = ?", (row["user_id"],))
     return get_user(db, row["user_id"]), purpose

@@ -11,13 +11,15 @@ mode keeps concurrent readers from blocking the writer.
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -27,11 +29,10 @@ CREATE TABLE IF NOT EXISTS meta (
 
 CREATE TABLE IF NOT EXISTS users (
     id              TEXT PRIMARY KEY,
-    email           TEXT,
+    username        TEXT,
     password_hash   TEXT NOT NULL DEFAULT '',
     display_name    TEXT NOT NULL DEFAULT '',
     status          TEXT NOT NULL DEFAULT 'active',
-    quota_preset    TEXT NOT NULL DEFAULT 'starter',
     max_accounts    INTEGER NOT NULL DEFAULT 3,
     max_bots        INTEGER NOT NULL DEFAULT 3,
     max_smart_bots  INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +303,61 @@ def _migrate_v5(connection: sqlite3.Connection) -> None:
     )
 
 
+USERNAME_RE = re.compile(r"[A-Za-z0-9_.\-]{3,32}")
+
+
+def _free_username(candidates: list[str], taken: set[str]) -> str:
+    names = [re.sub(r"[^A-Za-z0-9_.\-]", "", re.sub(r"\s+", "_", name))[:32] for name in candidates]
+    names = [name for name in names if USERNAME_RE.fullmatch(name)] or ["user"]
+    for name in names:
+        if name.lower() not in taken:
+            return name
+    number = 2
+    while f"{names[0][:28]}{number}".lower() in taken:
+        number += 1
+    return f"{names[0][:28]}{number}"
+
+
+def _migrate_v6(connection: sqlite3.Connection) -> None:
+    """User names instead of emails.
+
+    The display name becomes the user name, or the part before the @ if another
+    user already has it. Emails are dropped, also from the audit log. Users who
+    never had a login keep none. An old `quota_preset` column may remain; it is
+    no longer read.
+    """
+    connection.execute("DROP INDEX IF EXISTS users_email_key")
+    connection.execute("ALTER TABLE users RENAME COLUMN email TO username")
+    taken: set[str] = set()
+    for row in connection.execute(
+        "SELECT id, username, display_name FROM users WHERE username IS NOT NULL "
+        "ORDER BY created_at, rowid"
+    ).fetchall():
+        name = _free_username([row["display_name"], row["username"].split("@", 1)[0]], taken)
+        taken.add(name.lower())
+        connection.execute("UPDATE users SET username = ? WHERE id = ?", (name, row["id"]))
+        connection.execute(
+            "UPDATE audit_log SET actor_label = ? WHERE actor_id = ?", (name, row["id"])
+        )
+        connection.execute(
+            "UPDATE audit_log SET target_label = ? WHERE target_user_id = ?", (name, row["id"])
+        )
+    for row in connection.execute(
+        "SELECT id, detail FROM audit_log WHERE detail LIKE '%\"email\"%'"
+    ).fetchall():
+        detail = json.loads(row["detail"])
+        detail.pop("email", None)
+        connection.execute(
+            "UPDATE audit_log SET detail = ? WHERE id = ?", (json.dumps(detail), row["id"])
+        )
+
+
+# MIGRATIONS[n - 1] turns a version n database into version n + 1.
+MIGRATIONS = (
+    _migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6,
+)
+
+
 class Database:
     def __init__(self, path: str) -> None:
         self.path = str(Path(path))
@@ -320,56 +376,22 @@ class Database:
                 )
             else:
                 version = int(row["value"])
-                if version == 1:
-                    _migrate_v1(connection)
-                    _migrate_v2(connection)
-                    _migrate_v3(connection)
-                    _migrate_v4(connection)
-                    _migrate_v5(connection)
-                    connection.execute(
-                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
-                elif version == 2:
-                    _migrate_v2(connection)
-                    _migrate_v3(connection)
-                    _migrate_v4(connection)
-                    _migrate_v5(connection)
-                    connection.execute(
-                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
-                elif version == 3:
-                    _migrate_v3(connection)
-                    _migrate_v4(connection)
-                    _migrate_v5(connection)
-                    connection.execute(
-                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
-                elif version == 4:
-                    _migrate_v4(connection)
-                    _migrate_v5(connection)
-                    connection.execute(
-                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
-                elif version == 5:
-                    _migrate_v5(connection)
-                    connection.execute(
-                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
-                elif version != SCHEMA_VERSION:
+                if not 1 <= version <= SCHEMA_VERSION:
                     raise RuntimeError(
                         f"database schema version {version} != expected {SCHEMA_VERSION}"
                     )
+                for migrate in MIGRATIONS[version - 1:]:
+                    migrate(connection)
+                connection.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                    (str(SCHEMA_VERSION),),
+                )
 
-            # Created after the migration because v1 does not have users.email
-            # yet; IF NOT EXISTS makes the fresh-database path a no-op.
+            # Created after the migration because older ones have no
+            # users.username yet; IF NOT EXISTS makes the fresh-database path a no-op.
             connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS users_email_key "
-                "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL"
+                "CREATE UNIQUE INDEX IF NOT EXISTS users_username_key "
+                "ON users(username COLLATE NOCASE) WHERE username IS NOT NULL"
             )
             # Created after migrations: a v5 ms_flows table gains state_hash
             # in _migrate_v5, so the index cannot live in the fresh schema.

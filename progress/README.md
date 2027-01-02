@@ -133,8 +133,7 @@ Main gaps at the start of this plan:
 - Accounts are **invite-only by default**. Public registration is an opt-in
   setting and never grants admin rights.
 - The first admin is created with a one-time setup flow and the
-  `ADMIN_SETUP_TOKEN`. `ADMIN_EMAILS`, when set, is an allowlist for the first
-  admin setup, not an automatic promotion list.
+  `ADMIN_SETUP_TOKEN`.
 - An admin creates a user from the Admin panel. The server returns a one-time
   invite link. The admin sends it directly to the user. No email server is
   needed.
@@ -145,21 +144,21 @@ Main gaps at the start of this plan:
   user, create a new invite, send a password reset link, and sign out all of
   the user's sessions. Admins cannot disable, reset or demote themselves.
 - The system always keeps at least one active admin.
-- Limits use presets plus per-user overrides:
+- The admin chooses the limits of each user on creation; there are no presets
+  (decided 2027-01-01):
   - `max_accounts`: linked Minecraft accounts
   - `max_bots`: total running bots
   - `max_smart_bots`: how many of those may be Smart bots
-- Presets: Starter (3 accounts, 3 bots, 0 Smart), Standard (10 accounts,
-  6 bots, 2 Smart), Full (20 accounts, 10 bots, 10 Smart). Custom values are
-  allowed. `max_smart_bots` cannot be higher than `max_bots`.
+- `max_smart_bots` cannot be higher than `max_bots`.
 - Smart commands need at least one Smart bot slot. Bot kinds are `CONNECTION`
   and `SMART`; `AFK` and `ACTIVE` are kept as input aliases.
 - Limits are checked in one place: account linking, starting a bot, Smart
   commands, and automatic bot restore. Lowering a limit does not kill running
   bots. Disabling a user stops their bots.
 - Every admin change is written to an audit log without passwords or tokens.
-- Website Microsoft sign-in is off by default. Local email + password is the
-  default login.
+- Website logins are user name + password only, without emails (decided
+  2027-01-01). A name can be used once, ignoring case. Microsoft
+  sign-in only links Minecraft accounts to the signed-in user.
 
 ### Minecraft workers
 
@@ -227,9 +226,6 @@ internet exposure.
   online-mode servers with a real account, and modded servers are untested.
 - Step 8: containers still run as root (without capabilities), workers can reach
   internal addresses, and `WORKER_ISOLATE_SMART` is off by default.
-- Open decision: with `MICROSOFT_SIGNIN=true`, any Microsoft login creates a
-  website user even when registration is closed. Decide whether it should only
-  let existing users in.
 - Keep the single-backend-process rule until rate limits, locks and flows move
   to a shared store.
 
@@ -423,3 +419,18 @@ internet exposure.
     The live test checks it (`server-command`).
   - Changing settings of a running bot restarts it, because BotServer cannot
     change them while the bot runs.
+- **2027-01-01**: Separated website accounts from Minecraft accounts.
+  - Removed website login through Microsoft and `MICROSOFT_SIGNIN`.
+  - Admins open registration and set the limits of new users in the Admin page.
+    Invites work without an email; the invited person enters their own.
+  - One Minecraft account can run several instances, one per server. The
+    instance limits count over all accounts of a user.
+  - Admins see counts only, no account names, servers, positions or errors.
+    Using a password link removes the linked Minecraft accounts.
+  - `--admin-link` (or `run-test.bat admin`) gives an existing user a login.
+- **2027-01-01**: User names instead of emails, and no more presets.
+  - Schema version 7 turns existing emails into user names and keeps passwords,
+    limits and linked accounts. `ADMIN_EMAILS` and `DEFAULT_PRESET` are gone.
+  - The admin enters all three limits when creating a user. Registration keeps
+    its own limits in the Admin page.
+  - Failed logins are limited per user name and address, and per user name.

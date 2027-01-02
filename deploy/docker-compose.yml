@@ -1,7 +1,7 @@
 # Self-hosted AFKeeper bot platform: BotServer + website backend.
 #
 #   cd deploy
-#   cp .env.example .env        # edit PUBLIC_URL, secrets, admin email
+#   cp .env.example .env        # edit PUBLIC_URL, secrets
 #   docker compose up -d --build
 #
 # The website is published on 127.0.0.1:8000 only. Put a reverse proxy with

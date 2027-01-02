@@ -9,16 +9,18 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import users
 from .api import router
 from .auth_service import AuthService
 from .botserver import BotServerClient
-from .config import BOTCRAFT_CLIENT_ID, Config, load_config
+from .config import BOTCRAFT_CLIENT_ID, Config, is_loopback, load_config
 from .db import Database
 from .demo import DemoBotServer
 from .errors import ServiceError
@@ -28,6 +30,38 @@ from .service import BotService
 from .workers import WorkerPool, make_launcher
 
 log = logging.getLogger(__name__)
+
+
+def _drop_query(record: logging.LogRecord) -> bool:
+    """Keep query strings (OAuth codes, invite and reset tokens) out of the log."""
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, path, *rest = record.args
+        record.args = (client, method, str(path).partition("?")[0], *rest)
+    return True
+
+
+def _loopback_redirect(request: Request, public_url: str) -> str | None:
+    """Move a page opened on another loopback name to PUBLIC_URL.
+
+    Microsoft only accepts http://localhost as a local redirect URI, but
+    cookies set on 127.0.0.1 are not sent to localhost, so a callback that
+    arrives on the other name would never find the browser's sign-in.
+    """
+    path = request.url.path
+    if request.method not in {"GET", "HEAD"} or not is_loopback(public_url):
+        return None
+    if path.startswith("/api/") and path != "/api/auth/microsoft/callback":
+        return None
+    try:
+        host = urlsplit("//" + request.headers.get("host", ""))
+        public = urlsplit(public_url)
+        same_port = (host.port or 80) == (public.port or 80)
+    except ValueError:
+        return None
+    if not same_port or host.hostname == public.hostname or not is_loopback(host.geturl()):
+        return None
+    query = f"?{request.url.query}" if request.url.query else ""
+    return public_url.rstrip("/") + path + query
 
 
 def create_app(
@@ -62,6 +96,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        logging.getLogger("uvicorn.access").addFilter(_drop_query)
         db.init()
         service = BotService(config, db, box, ms, None)
         client = botserver
@@ -112,12 +147,15 @@ def create_app(
                 "for browser PKCE sign-in.",
                 BOTCRAFT_CLIENT_ID,
             )
-        if config.admin_emails:
-            log.info("admin setup allowlist: %s", ", ".join(config.admin_emails))
         if not config.admin_setup_token:
             log.info(
                 "ADMIN_SETUP_TOKEN is empty: first-admin setup is disabled until it is set"
             )
+            if not users.has_active_admin(db):
+                log.warning(
+                    "there is no admin yet; run this program once more with --admin-link "
+                    "(and the same --env-file) to get a one-time admin link"
+                )
         log.info(
             "backend ready: %s (bot server: %s)",
             config.public_url,
@@ -158,7 +196,8 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
-        response = await call_next(request)
+        target = _loopback_redirect(request, config.public_url)
+        response = RedirectResponse(target) if target else await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

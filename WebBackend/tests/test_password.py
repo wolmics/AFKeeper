@@ -10,15 +10,15 @@ from backend.main import create_app
 from conftest import login
 
 ORIGIN = {"Origin": "http://frontend.test"}
-EMAIL = "alice@example.com"
+NAME = "alice"
 OLD = "old-password-123"
 NEW = "new-password-456"
 
 
-def register(client: TestClient, email: str = EMAIL, password: str = OLD) -> str:
+def register(client: TestClient, username: str = NAME, password: str = OLD) -> str:
     response = client.post(
         "/api/auth/register",
-        json={"email": email, "password": password, "display_name": "Alice"},
+        json={"username": username, "password": password},
         headers=ORIGIN,
     )
     assert response.status_code == 200, response.text
@@ -38,7 +38,7 @@ def change(client: TestClient, current: str, new: str):
 def sign_in(client: TestClient, password: str):
     return client.post(
         "/api/auth/login",
-        json={"email": EMAIL, "password": password},
+        json={"username": NAME, "password": password},
         headers=ORIGIN,
     )
 
@@ -120,7 +120,7 @@ def test_password_hash_changes_after_update(client, app):
         connection = sqlite3.connect(app.state.config.db_path)
         try:
             return connection.execute(
-                "SELECT password_hash FROM users WHERE email = ?", (EMAIL,)
+                "SELECT password_hash FROM users WHERE username = ?", (NAME,)
             ).fetchone()[0]
         finally:
             connection.close()
@@ -135,8 +135,11 @@ def test_password_hash_changes_after_update(client, app):
     assert NEW not in after
 
 
-def test_microsoft_account_cannot_change_password(client):
+def test_user_without_password_cannot_change_password(client, app):
+    """Users from the time when Microsoft was a website login."""
     login(client, "code-alice")
+    with app.state.db.connect() as connection:
+        connection.execute("UPDATE users SET username = NULL, password_hash = ''")
     me = client.get("/api/me").json()
     assert me["has_password"] is False
     response = change(client, "anything-at-all", NEW)
@@ -164,11 +167,9 @@ def test_change_password_is_rate_limited(tmp_path, fake_microsoft, fake_botserve
         auth_start_rate_limit=10_000,
         password_change_rate_limit=2,
         supervisor_interval_s=3600,
-        microsoft_signin=True,
         ms_client_id="test-client-id",
         ms_redirect_uri="http://testserver/api/auth/microsoft/callback",
         registration_enabled=True,
-        default_preset="full",
     )
     app = create_app(config, microsoft=fake_microsoft, botserver=fake_botserver)
     with TestClient(app) as limited:

@@ -4,10 +4,12 @@
 """HTTP API for the website and admin panel.
 
 Auth model:
-* email + password accounts (scrypt hashes), plus optional Microsoft sign-in
-  through one auth service: browser Authorization Code + PKCE for an approved
-  app, or the legacy Botcraft public device-code fallback behind an explicit
-  private-hosting flag
+* user name + password accounts (scrypt hashes) from public sign-up or an invite
+* Microsoft sign-in only links a Minecraft account to the signed-in user:
+  browser Authorization Code + PKCE for an approved app, or the legacy Botcraft
+  public device-code fallback behind an explicit private-hosting flag
+* Minecraft accounts, their instances and chat are visible to their owner only;
+  admins get users, limits and counts
 * opaque session cookie (HttpOnly, SameSite=Lax), only its SHA-256 is stored
 * OAuth state and binder values are stored as hashes; PKCE verifiers and
   legacy device codes are encrypted and consumed atomically
@@ -30,7 +32,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import accounts, audit, plans, user_tokens, users, versions
+from . import accounts, audit, plans, registration, user_tokens, users, versions
 from .auth_service import (
     MS_BINDER_COOKIE,
     MS_BINDER_PATH,
@@ -141,24 +143,24 @@ def require_same_origin(request: Request) -> None:
 
 
 class RegisterIn(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
+    username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
-    display_name: str | None = Field(default=None, max_length=40)
 
 
 class SetupIn(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
+    username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
-    display_name: str | None = Field(default=None, max_length=40)
     setup_token: str = Field(default="", max_length=200)
 
 
 class TokenAcceptIn(BaseModel):
+    # Only used when the user has no name yet.
+    username: str | None = Field(default=None, max_length=64)
     password: str = Field(min_length=1, max_length=200)
 
 
 class LoginIn(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
+    username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
 
 
@@ -168,12 +170,12 @@ class PasswordChangeIn(BaseModel):
 
 
 class AuthStartIn(BaseModel):
-    mode: Literal["login", "link"] = "login"
+    mode: Literal["link"] = "link"
 
 
 class AuthStartOut(BaseModel):
     flow_id: str
-    mode: str = "login"
+    mode: str = "link"
     auth_mode: str = ""
     status: str
     authorization_url: str = ""
@@ -203,6 +205,8 @@ class ChatLineOut(BaseModel):
     id: int
     at: int
     account_id: str
+    # host:port of the instance that saw it.
+    server: str
     sender: str
     message: str
     system: bool
@@ -216,7 +220,7 @@ class UsageOut(BaseModel):
 
 class MeOut(BaseModel):
     id: str
-    email: str | None
+    username: str | None
     display_name: str
     is_admin: bool
     has_password: bool
@@ -266,17 +270,21 @@ class BotOut(BaseModel):
 
 
 class AdminUserCreate(BaseModel):
-    email: str = Field(min_length=3, max_length=320)
-    display_name: str | None = Field(default=None, max_length=40)
-    quota_preset: str = Field(default=plans.DEFAULT_PRESET, max_length=20)
-    max_accounts: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
-    max_bots: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
-    max_smart_bots: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
+    username: str = Field(min_length=1, max_length=64)
+    max_accounts: int = Field(ge=0, le=plans.MAX_LIMIT)
+    max_bots: int = Field(ge=0, le=plans.MAX_LIMIT)
+    max_smart_bots: int = Field(ge=0, le=plans.MAX_LIMIT)
     is_admin: bool = False
 
 
+class AdminRegistrationIn(BaseModel):
+    enabled: bool
+    max_accounts: int = Field(ge=0, le=plans.MAX_LIMIT)
+    max_bots: int = Field(ge=0, le=plans.MAX_LIMIT)
+    max_smart_bots: int = Field(ge=0, le=plans.MAX_LIMIT)
+
+
 class AdminUserPatch(BaseModel):
-    quota_preset: str | None = Field(default=None, max_length=20)
     max_accounts: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
     max_bots: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
     max_smart_bots: int | None = Field(default=None, ge=0, le=plans.MAX_LIMIT)
@@ -285,7 +293,7 @@ class AdminUserPatch(BaseModel):
 
 class InviteInfoOut(BaseModel):
     purpose: str
-    email: str | None
+    username: str | None
     display_name: str
     expires_at: int
 
@@ -358,7 +366,7 @@ def _me_out(service: BotService, user: users.User) -> MeOut:
     last_runs = service.last_runs(user.id)
     return MeOut(
         id=user.id,
-        email=user.email,
+        username=user.username,
         display_name=user.display_name,
         is_admin=user.is_admin,
         has_password=user.has_password,
@@ -419,14 +427,14 @@ async def health(
         },
         "demo_mode": config.demo_mode,
         "password_signin": True,
-        "registration": config.registration_enabled,
-        "microsoft_signin": bool(ms_ready and config.microsoft_signin),
+        "registration": registration.load(service.db, config).enabled,
         "microsoft_auth": ms_ready,
         "microsoft_auth_mode": config.auth_mode if ms_ready else None,
         "microsoft_legacy": bool(ms_ready and config.auth_mode == "device"),
-        "setup_required": not users.has_active_admin(service.db),
+        # Without a setup token the form could never succeed.
+        "setup_required": bool(config.admin_setup_token)
+        and not users.has_active_admin(service.db),
         "password_min_length": config.password_min_length,
-        "presets": plans.preset_list(),
         "invite_ttl_hours": config.invite_ttl_hours,
     }
 
@@ -441,8 +449,6 @@ async def register(
     service: BotService = Depends(get_service),
     config: Config = Depends(get_config),
 ) -> Response:
-    if not config.registration_enabled:
-        raise Forbidden("registration is disabled; ask an admin for an invite link")
     limiter = request.app.state.limiter
     if not limiter.allow("register:" + _client_ip(request), config.auth_start_rate_limit):
         raise RateLimited("too many sign-up attempts, wait a few minutes")
@@ -450,13 +456,12 @@ async def register(
     user = users.register_user(
         service.db,
         config,
-        email=payload.email,
+        username=payload.username,
         password=payload.password,
-        display_name=payload.display_name,
     )
     with service.db.connect() as connection:
         token = _create_session(connection, user.id, request, config)
-    log.info("new website account %s (preset %s)", user.id, user.quota_preset)
+    log.info("new website account %s", user.id)
     return _session_response({"ok": True, "user_id": user.id}, token, config)
 
 
@@ -475,9 +480,8 @@ async def setup_first_admin(
     user = users.setup_admin(
         service.db,
         config,
-        email=payload.email,
+        username=payload.username,
         password=payload.password,
-        display_name=payload.display_name,
         setup_token=payload.setup_token,
     )
     with service.db.connect() as connection:
@@ -487,7 +491,6 @@ async def setup_first_admin(
         actor=user,
         action="admin.setup",
         target=user,
-        detail={"email": user.email},
     )
     log.info("first admin created: %s", user.id)
     return _session_response({"ok": True, "user_id": user.id}, token, config)
@@ -502,7 +505,7 @@ async def invite_info(
         raise NotFound("this link is invalid or has expired")
     return InviteInfoOut(
         purpose=info["purpose"],
-        email=info["email"],
+        username=info["username"],
         display_name=info["display_name"],
         expires_at=info["expires_at"],
     )
@@ -520,15 +523,27 @@ async def accept_invite(
     if not limiter.allow("invite:" + _client_ip(request), config.auth_start_rate_limit):
         raise RateLimited("too many attempts, wait a few minutes")
 
+    info = user_tokens.inspect(service.db, token)
+    linked: list[accounts.Account] = []
+    if info is not None and info["purpose"] != "admin":
+        # Accepting removes the linked accounts, so stop what uses them first.
+        users.validate_password(payload.password, config)
+        linked = accounts.list_accounts(service.db, info["user_id"])
+        await service.stop_user_bots(info["user_id"], reason="the password was reset")
     user, purpose = user_tokens.accept(
-        service.db, config, token, password=payload.password
+        service.db, config, token, password=payload.password, username=payload.username
     )
+    for account in linked:
+        service.forget_chat(account.id)
     with service.db.connect() as connection:
         session = _create_session(connection, user.id, request, config)
     audit.record(
         service.db,
         actor=user,
-        action="auth.invite_accepted" if purpose == "invite" else "auth.password_reset",
+        action={
+            "invite": "auth.invite_accepted",
+            "admin": "auth.admin_link_accepted",
+        }.get(purpose, "auth.password_reset"),
         target=user,
     )
     log.info("%s completed for %s", purpose, user.id)
@@ -545,14 +560,22 @@ async def login(
     config: Config = Depends(get_config),
 ) -> Response:
     limiter = request.app.state.limiter
-    address = payload.email.strip().lower()
+    name = payload.username.strip().lower()
+    # User names are easy to guess, so failures are counted too: a few from one
+    # address, and more in total, so one stranger cannot lock the owner out.
+    by_address = f"login_fail:{_client_ip(request)}:{name}"
+    by_name = "login_fail:" + name
     if not limiter.allow("login_ip:" + _client_ip(request), config.auth_start_rate_limit) \
-            or not limiter.allow("login_email:" + address, config.auth_start_rate_limit):
+            or limiter.count(by_address) >= config.login_failure_limit \
+            or limiter.count(by_name) >= config.login_failure_limit * 5:
         raise RateLimited("too many sign-in attempts, wait a few minutes")
 
-    user = users.authenticate(service.db, address, payload.password)
+    user = users.authenticate(service.db, name, payload.password)
     if user is None:
-        raise Unauthorized("invalid email or password")
+        limiter.hit(by_address)
+        limiter.hit(by_name)
+        raise Unauthorized("wrong user name or password")
+    limiter.clear(by_address)
 
     with service.db.connect() as connection:
         token = _create_session(connection, user.id, request, config)
@@ -565,13 +588,15 @@ async def auth_start(
     payload: AuthStartIn,
     request: Request,
     response: Response,
+    user: users.User = Depends(current_user),
     config: Config = Depends(get_config),
     auth: AuthService = Depends(get_auth),
 ) -> AuthStartOut:
+    """Link a Minecraft account to the signed-in user. Not a website login."""
     limiter = request.app.state.limiter
     if not limiter.allow("auth_start:" + _client_ip(request), config.auth_start_rate_limit):
         raise RateLimited("too many sign-in attempts, wait a few minutes")
-    flow, binder = await auth.start(payload.mode, _session_user(request))
+    flow, binder = await auth.start(user)
     if binder:
         response.set_cookie(
             MS_BINDER_COOKIE,
@@ -598,7 +623,6 @@ async def auth_callback(
     state: str = "",
     error: str = "",
     error_description: str = "",
-    service: BotService = Depends(get_service),
     config: Config = Depends(get_config),
     auth: AuthService = Depends(get_auth),
 ) -> RedirectResponse:
@@ -609,8 +633,8 @@ async def auth_callback(
         state=state,
         code=code,
         error=error,
-        error_description=error_description,
         binder=request.cookies.get(MS_BINDER_COOKIE, ""),
+        user=_session_user(request),
     )
     base = _frontend_base(config)
     target = (
@@ -620,13 +644,6 @@ async def auth_callback(
     )
     redirect = RedirectResponse(target, status_code=303)
     _clear_cookie(redirect, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
-    if result.login_user_id:
-        with service.db.connect() as connection:
-            session_token = _create_session(
-                connection, result.login_user_id, request, config
-            )
-        _session_cookie(redirect, session_token, config)
-        log.info("Microsoft sign-in completed for %s", result.login_user_id)
     return redirect
 
 
@@ -635,7 +652,6 @@ async def auth_poll(
     flow_id: str,
     request: Request,
     response: Response,
-    service: BotService = Depends(get_service),
     config: Config = Depends(get_config),
     auth: AuthService = Depends(get_auth),
 ) -> AuthStartOut:
@@ -646,13 +662,6 @@ async def auth_poll(
         _session_user(request),
         request.cookies.get(MS_BINDER_COOKIE, ""),
     )
-    if result.login_user_id:
-        with service.db.connect() as connection:
-            session_token = _create_session(
-                connection, result.login_user_id, request, config
-            )
-        _session_cookie(response, session_token, config)
-        log.info("Microsoft sign-in completed for %s", result.login_user_id)
     if result.flow["status"] in {"complete", "error", "expired", "cancelled"}:
         _clear_cookie(response, MS_BINDER_COOKIE, config, path=MS_BINDER_PATH)
     return AuthStartOut(**result.flow)
@@ -680,7 +689,9 @@ async def auth_cancel(
 
 class DemoLoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=32)
-    preset: str | None = Field(default=None, max_length=20)
+    max_accounts: int = Field(default=plans.ADMIN_LIMITS[0], ge=0, le=plans.MAX_LIMIT)
+    max_bots: int = Field(default=plans.ADMIN_LIMITS[1], ge=0, le=plans.MAX_LIMIT)
+    max_smart_bots: int = Field(default=plans.ADMIN_LIMITS[2], ge=0, le=plans.MAX_LIMIT)
     is_admin: bool = False
 
 
@@ -703,9 +714,8 @@ async def demo_login(
         raise RateLimited("too many sign-in attempts, wait a few minutes")
 
     key = username.lower()
-    slug, accounts_limit, bots_limit, smart_limit = plans.resolve_limits(
-        payload.preset or config.default_preset
-    )
+    limits = (payload.max_accounts, payload.max_bots, payload.max_smart_bots)
+    plans.validate_limits(*limits)
     admin_flag = 1 if payload.is_admin else 0
     with service.db.connect() as connection:
         row = connection.execute(
@@ -715,11 +725,11 @@ async def demo_login(
             user_id = "usr_" + secrets.token_hex(12)
             timestamp = now()
             connection.execute(
-                "INSERT INTO users(id, display_name, status, quota_preset, max_accounts, "
+                "INSERT INTO users(id, display_name, status, max_accounts, "
                 "max_bots, max_smart_bots, is_admin, created_at, last_login_at) "
-                "VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)",
                 (
-                    user_id, username, slug, accounts_limit, bots_limit, smart_limit,
+                    user_id, username, *limits,
                     admin_flag, timestamp, timestamp,
                 ),
             )
@@ -731,16 +741,16 @@ async def demo_login(
         else:
             user_id = row["user_id"]
             connection.execute(
-                "UPDATE users SET last_login_at = ?, status = 'active', quota_preset = ?, "
+                "UPDATE users SET last_login_at = ?, status = 'active', "
                 "max_accounts = ?, max_bots = ?, max_smart_bots = ?, is_admin = ? WHERE id = ?",
                 (
-                    now(), slug, accounts_limit, bots_limit, smart_limit, admin_flag, user_id,
+                    now(), *limits, admin_flag, user_id,
                 ),
             )
         session_token = _create_session(connection, user_id, request, config)
 
     response = JSONResponse(
-        {"ok": True, "user_id": user_id, "preset": slug, "is_admin": bool(payload.is_admin)}
+        {"ok": True, "user_id": user_id, "is_admin": bool(payload.is_admin)}
     )
     _session_cookie(response, session_token, config)
     return response
@@ -957,16 +967,37 @@ async def admin_overview(
     admin: users.User = Depends(current_admin),
     service: BotService = Depends(get_service),
 ) -> dict[str, Any]:
-    return service.admin_overview()
+    return {
+        **service.admin_overview(),
+        "registration": registration.load(service.db, service.config).as_dict(),
+    }
+
+
+@router.post("/admin/registration", dependencies=[Depends(require_same_origin)])
+async def admin_set_registration(
+    payload: AdminRegistrationIn,
+    admin: users.User = Depends(current_admin),
+    service: BotService = Depends(get_service),
+) -> dict[str, Any]:
+    """Open or close public sign-up and set the limits new users get."""
+    before = registration.load(service.db, service.config).as_dict()
+    after = registration.save(service.db, **payload.model_dump()).as_dict()
+    changes = {
+        name: {"from": before[name], "to": value}
+        for name, value in after.items()
+        if before[name] != value
+    }
+    if changes:
+        audit.record(service.db, actor=admin, action="registration.update", detail=changes)
+    return {"registration": after}
 
 
 def _admin_user_out(user: users.User) -> dict[str, Any]:
     return {
         "id": user.id,
-        "email": user.email,
+        "username": user.username,
         "display_name": user.display_name,
         "status": user.status,
-        "quota_preset": user.quota_preset,
         "max_accounts": user.max_accounts,
         "max_bots": user.max_bots,
         "max_smart_bots": user.max_smart_bots,
@@ -998,13 +1029,8 @@ async def admin_create_user(
 ) -> dict[str, Any]:
     target = users.create_invited_user(
         service.db,
-        config,
-        email=payload.email,
-        display_name=payload.display_name,
-        preset=payload.quota_preset,
-        max_accounts=payload.max_accounts,
-        max_bots=payload.max_bots,
-        max_smart_bots=payload.max_smart_bots,
+        username=payload.username,
+        limits=(payload.max_accounts, payload.max_bots, payload.max_smart_bots),
         is_admin=payload.is_admin,
     )
     token, expires_at = user_tokens.create_invite(
@@ -1016,7 +1042,6 @@ async def admin_create_user(
         action="user.create",
         target=target,
         detail={
-            "quota_preset": target.quota_preset,
             "max_accounts": target.max_accounts,
             "max_bots": target.max_bots,
             "max_smart_bots": target.max_smart_bots,
@@ -1046,14 +1071,13 @@ async def admin_update_user(
     target = users.update_user(
         service.db,
         user_id,
-        quota_preset=payload.quota_preset,
         max_accounts=payload.max_accounts,
         max_bots=payload.max_bots,
         max_smart_bots=payload.max_smart_bots,
         is_admin=payload.is_admin,
     )
     changes: dict[str, Any] = {}
-    for name in ("quota_preset", "max_accounts", "max_bots", "max_smart_bots", "is_admin"):
+    for name in ("max_accounts", "max_bots", "max_smart_bots", "is_admin"):
         old_value = getattr(before, name)
         new_value = getattr(target, name)
         if old_value != new_value:

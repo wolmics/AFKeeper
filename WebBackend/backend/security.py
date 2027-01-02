@@ -89,7 +89,7 @@ def verify_password(password: str, encoded: str) -> bool:
     return hmac.compare_digest(candidate, expected)
 
 
-# Verifying against this for unknown emails keeps the response time similar to
+# Verifying against this for unknown users keeps the response time similar to
 # a wrong password, which makes account enumeration by timing much harder.
 DUMMY_PASSWORD_HASH = hash_password("dummy-password-not-used")
 
@@ -135,11 +135,25 @@ class RateLimiter:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
 
     def allow(self, key: str, limit: int, window_s: int = 600) -> bool:
+        if self.count(key, window_s) >= limit:
+            return False
+        self.hit(key)
+        return True
+
+    def count(self, key: str, window_s: int = 600) -> int:
+        """Hits in the window, without adding one."""
+        hits = self._hits.get(key)
+        if hits is None:
+            return 0
         now = time.monotonic()
-        hits = self._hits[key]
         while hits and now - hits[0] > window_s:
             hits.popleft()
-        if len(hits) >= limit:
-            return False
-        hits.append(now)
-        return True
+        if not hits:
+            del self._hits[key]
+        return len(hits)
+
+    def hit(self, key: str) -> None:
+        self._hits[key].append(time.monotonic())
+
+    def clear(self, key: str) -> None:
+        self._hits.pop(key, None)

@@ -26,7 +26,6 @@ def demo_client(tmp_path):
         cookie_secure=False,
         supervisor_interval_s=3600,
         auth_start_rate_limit=10_000,
-        default_preset="full",
     )
     app = create_app(config)
     with TestClient(app) as client:
@@ -58,22 +57,20 @@ def start_bot(client: TestClient, account_id: str, kind: str = "SMART") -> dict:
 def test_health_reports_demo_mode(demo_client):
     health = demo_client.get("/api/health").json()
     assert health["demo_mode"] is True
-    assert health["microsoft_signin"] is False
     assert health["bot_server"]["connected"] is True
     assert health["bot_server"]["mc_version"] == "26.2"
     assert "cancel" in health["bot_server"]["capabilities"]
 
 
-def test_demo_login_preset_and_admin_choice(demo_client):
+def test_demo_login_limits_and_admin_choice(demo_client):
     response = demo_client.post(
         "/api/auth/demo",
-        json={"username": "starter", "preset": "starter"},
+        json={"username": "starter", "max_accounts": 3, "max_bots": 3, "max_smart_bots": 0},
         headers=ORIGIN,
     )
     assert response.status_code == 200, response.text
     me = demo_client.get("/api/me").json()
     assert me["is_admin"] is False
-    assert me["plan"]["preset"] == "starter"
     assert me["plan"]["max_accounts"] == 3
     assert me["plan"]["max_bots"] == 3
     assert me["plan"]["max_smart_bots"] == 0
@@ -93,20 +90,19 @@ def test_demo_login_preset_and_admin_choice(demo_client):
     demo_client.post("/api/auth/logout", headers=ORIGIN)
     response = demo_client.post(
         "/api/auth/demo",
-        json={"username": "boss", "preset": "full", "is_admin": True},
+        json={"username": "boss", "is_admin": True},
         headers=ORIGIN,
     )
     assert response.status_code == 200, response.text
     me = demo_client.get("/api/me").json()
     assert me["is_admin"] is True
-    assert me["plan"]["preset"] == "full"
     assert me["plan"]["max_smart_bots"] == 10
     assert demo_client.get("/api/admin/overview").status_code == 200
 
 
     demo_client.post("/api/auth/logout", headers=ORIGIN)
     bad = demo_client.post(
-        "/api/auth/demo", json={"username": "boss", "preset": "gold"}, headers=ORIGIN
+        "/api/auth/demo", json={"username": "boss", "max_bots": 1, "max_smart_bots": 2}, headers=ORIGIN
     )
     assert bad.status_code == 400
 
@@ -228,7 +224,8 @@ def test_demo_accounts_and_bots_are_isolated_per_user(demo_client):
 
 
 def test_microsoft_signin_is_disabled_in_demo_mode(demo_client):
-    response = demo_client.post("/api/auth/microsoft/start", json={"mode": "login"})
+    demo_login(demo_client, "alice")
+    response = demo_client.post("/api/auth/microsoft/start", json={"mode": "link"})
     assert response.status_code == 400
     assert "demo mode" in response.json()["message"].lower()
 
